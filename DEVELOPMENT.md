@@ -204,9 +204,82 @@ comparison. The runs differ in order, time, and coverage. The interrupted sample
 show a substantial improvement, so the QUIC flag remains an internal diagnostic option.
 No transport environment variable or production REST rollout was added.
 
+## Flight monitoring library
+
+The custom branch exports `api-anything/flights` as a separate Node.js library. The core CLI,
+REST service, and operation formats keep their existing entry points. The monitoring API
+takes explicit round-trip dates, origin and destination airport codes, adult count, cabin,
+and currency. Airport and currency codes are normalized. All monetary amounts use integer
+minor units of the request currency.
+
+| Module | Responsibility |
+|---|---|
+| `src/flights/model.ts` | Validated requests and responses, provider interface, and quote types |
+| `src/flights/providers.ts` | Google Flights adapter and deterministic synthetic provider |
+| `src/flights/monitor.ts` | Run one caller-initiated search, measure its duration, and record its outcome |
+| `src/flights/storage.ts` | SQLite request keys, per-provider attempts, historical quotes, and options |
+| `src/flights/costs.ts` | Group and per-person airfare, driving, parking, and shared group total |
+
+The Google adapter uses the installed read-only `google-flights-live/roundtrip-all`
+operation through the normal core call path. It uses call-only mode to avoid learning,
+healing, and registry recovery. Argument validation, pacing, read guards, and recorded
+cooldowns remain in effect. The adapter supports economy in USD for one to nine adults.
+Its prices are group round-trip quotes associated with outbound options. The adapter
+does not infer the return flight or flight numbers from those quotes. Cancellation before
+the call prevents the send. Cancellation during the core call marks the observation
+cancelled when the bounded core call settles.
+
+The latest outcome can be a success, valid empty result, transient failure, cancellation,
+rate limit, or unavailable provider. SQLite commits each attempt and its options together.
+The most recent priced attempt remains available after a failure or empty result with
+its timestamp, computed age, and a stale flag. A caller can also mark a price stale once
+it reaches a chosen maximum age. Histories are keyed by the full normalized request and
+provider. They store fixed failure categories and retry durations. Keep the database in
+a private directory outside the checkout, such as the existing API Anything runtime home.
+
+Use `roundTripMiles` for total driving distance and set `parkingDays` from the airport's
+billing rules. Driving and parking are shared costs charged once to the group total.
+Per-person airfare divides the group quote by adult count and rounds to a minor unit.
+
+An offline example after building the library:
+
+```js
+import { FlightStore, observeFlightSearch, syntheticFlightProvider } from "api-anything/flights";
+
+const db = new FlightStore(":memory:");
+const provider = syntheticFlightProvider([
+  {
+    status: "success",
+    options: [{
+      groupFareMinor: 251100,
+      quoteKind: "round-trip-from-outbound",
+      outbound: { origin: "ICT", destination: "FCO" }
+    }]
+  },
+  { status: "transient-failure", reason: "transport" }
+]);
+const request = {
+  origin: "ICT", destination: "FCO",
+  departureDate: "2027-04-12", returnDate: "2027-04-22",
+  adults: 3, cabin: "economy", currency: "USD"
+};
+
+try {
+  await observeFlightSearch(db, provider, request);
+  await observeFlightSearch(db, provider, request);
+  console.log(db.latest(provider.id, request)?.lastPrice);
+} finally {
+  db.close();
+}
+```
+
+Run `node --import tsx --test test/flights.test.ts` to check the monitoring layer. The
+tests use synthetic providers and stub the Google operation. The library performs no
+search on import or construction. Scheduled monitoring remains deferred.
+
 ## Remaining objectives
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.
 - Confirm return selection, full itineraries and per-segment flight numbers.
 - Add multi-city searches, flexible dates and multiple-airport comparisons.
-- Add driving and parking comparisons, historical quotes and a local dashboard.
+- Build a local dashboard and surface historical quotes and shared travel-cost comparisons.
