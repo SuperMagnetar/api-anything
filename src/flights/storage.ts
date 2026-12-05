@@ -15,6 +15,8 @@ import {
   wholeAmount,
 } from "./model.js";
 
+import { CalendarWatchStore } from "./watch/storage.js";
+
 const schema = `
   CREATE TABLE IF NOT EXISTS flight_searches (
     id INTEGER PRIMARY KEY,
@@ -78,6 +80,7 @@ const activeProviderFiles = new Set<string>();
 
 export class FlightStore {
   readonly calendar: CalendarHistory;
+  readonly watches: CalendarWatchStore;
   readonly #db: DatabaseSync;
   readonly #file?: string;
   readonly #activeProviders = new Set<string>();
@@ -88,6 +91,7 @@ export class FlightStore {
       db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
       db.exec(schema);
       this.calendar = new CalendarHistory(db);
+      this.watches = new CalendarWatchStore(db);
       if (file !== ":memory:") this.#file = realpathSync(file);
     } catch (error) {
       db.close();

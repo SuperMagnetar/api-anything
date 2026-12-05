@@ -8,6 +8,7 @@ import {
   wholeAmount,
 } from "../model.js";
 import type { FlightStore } from "../storage.js";
+import { fareThresholdSchema, meetsFareThreshold } from "../thresholds.js";
 import {
   CALENDAR_WINDOW_DAYS,
   type CalendarProvider,
@@ -24,17 +25,9 @@ import {
 import type { CalendarObservation, CalendarPriceObservation } from "./storage.js";
 
 const validRoute = routeSchema.refine((r) => r.origin !== r.destination, "origin and destination must differ");
-const thresholds = z
-  .object({
-    absoluteMaxMinor: wholeAmount.optional(),
-    historicalDropMinor: wholeAmount.optional(),
-    historicalDropPercent: z.number().min(0).max(100).optional(),
-  })
-  .refine((r) => Object.values(r).some((value) => value !== undefined), "at least one price threshold is required");
-
 const ruleSchema = z.object({
   route: validRoute,
-  thresholds,
+  thresholds: fareThresholdSchema,
   comparisons: z.array(validRoute).default([]),
 });
 const shared = z.object({
@@ -124,19 +117,6 @@ export interface CalendarDealRun {
   cooldownUntilMs?: number;
 }
 
-function promising(quote: CalendarQuote, previous: CalendarPriceObservation | undefined, rule: Rule): boolean {
-  const { absoluteMaxMinor, historicalDropMinor, historicalDropPercent } = rule.thresholds;
-  if (absoluteMaxMinor !== undefined && quote.indicativeFareMinor > absoluteMaxMinor) return false;
-  if (historicalDropMinor === undefined && historicalDropPercent === undefined) return true;
-  if (!previous) return false;
-  const drop = previous.indicativeFareMinor - quote.indicativeFareMinor;
-  return (
-    drop > 0 &&
-    (historicalDropMinor === undefined || drop >= historicalDropMinor) &&
-    (historicalDropPercent === undefined || drop * 100 >= previous.indicativeFareMinor * historicalDropPercent)
-  );
-}
-
 async function fetchCalendar(
   provider: CalendarProvider,
   request: CalendarRequest,
@@ -162,6 +142,7 @@ export async function discoverCalendarDeals(
   provider: CalendarProvider,
   input: CalendarDealPlan,
   signal?: AbortSignal,
+  historyBeforeRunId?: number,
 ): Promise<CalendarDealRun> {
   const plan = normalize(input);
   const result: CalendarDealRun = { attempts: [], deals: [], comparisonQueue: [], stopped: "completed" };
@@ -208,10 +189,10 @@ export async function discoverCalendarDeals(
       for (const quote of response.quotes) {
         const previous = store.calendar.history(provider.id, request, quote, {
           completeOnly: true,
-          beforeRunId: observation.id,
+          beforeRunId: Math.min(observation.id, historyBeforeRunId ?? observation.id),
           limit: 1,
         })[0];
-        if (!promising(quote, previous, rule)) continue;
+        if (!meetsFareThreshold(quote.indicativeFareMinor, previous?.indicativeFareMinor, rule.thresholds)) continue;
         result.deals.push({ request, quote, ...(previous ? { previous } : {}) });
         for (const route of rule.comparisons) {
           if (result.comparisonQueue.length >= plan.maxComparisons) break;

@@ -54,6 +54,11 @@ export class CalendarHistory {
     `);
   }
 
+  historyBoundary(): number {
+    return (this.db.prepare("SELECT COALESCE(MAX(id), 0) + 1 AS next FROM calendar_runs").get() as { next: number })
+      .next;
+  }
+
   record(
     provider: string,
     input: CalendarRequest,

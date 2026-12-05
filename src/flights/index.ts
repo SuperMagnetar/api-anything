@@ -4,6 +4,7 @@ export {
   discoverCalendarDeals,
   planCalendarSearches,
 } from "./calendar/discover.js";
+export { importCalendarHar, inspectCalendarHar } from "./calendar/har.js";
 export {
   CALENDAR_WINDOW_DAYS,
   type CalendarProvider,
@@ -36,3 +37,6 @@ export {
 } from "./orchestrate.js";
 export { googleFlightsProvider, syntheticFlightProvider } from "./providers.js";
 export { type FlightObservation, FlightStore, type LatestFlightPrice } from "./storage.js";
+export { DRY_RUN_PROVIDER, runCalendarDryRun } from "./watch/dry-run.js";
+export { type CalendarWatch, type CalendarWatchInput, calendarWatchSchema, watchWorkload } from "./watch/model.js";
+export type { WatchJob } from "./watch/storage.js";

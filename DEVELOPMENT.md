@@ -361,6 +361,88 @@ Run the synthetic calendar, flight, and orchestration tests offline:
 node --import tsx --test test/calendar-flights.test.ts test/flights.test.ts test/flight-orchestration.test.ts
 ```
 
+### Local HAR validation
+
+The capture summary establishes the calendar endpoint, multi-record responses, fixed durations
+of 10–15 nights, a window of at least 61 departure dates, and the flexible-return picker mode.
+It does not establish the exact round-trip payload layout. The offline parser's nested
+`wrb.fr` payload slot, row-array position and date/fare slots follow the existing one-way
+recipe. Synthetic round-trip fixtures test those assumptions and the interpretation of the
+row date in each mode. Missing fares, duplicate prices, incomplete framing, in-band failures,
+and the price's currency scale have synthetic coverage. Round-trip wire slots, captured
+framing boundaries, and whether every price represents the configured passenger group still
+need local verification against suitable captures. Unequal minimum and maximum durations
+remain unverified. The planner emits uniform-duration requests separately.
+
+Build first, then inspect a local HAR and optionally import entries using a normalized manifest.
+The utility reads files locally and writes only sanitized JSON to stdout. Keep both the HAR and
+any itinerary data outside the checkout.
+
+```sh
+npm run build
+node examples/calendar-har.mjs /private/path/capture.har
+node examples/calendar-har.mjs /private/path/capture.har /private/path/manifest.json
+```
+
+Inspection reports zero-based entry numbers, status, and whether response content is present.
+The importer accepts only POST entries for the exact documented `GetCalendarPicker` endpoint.
+It requires a caller-supplied request mapping so it never guesses the passenger group, route,
+dates, or mode from encoded captures. An example manifest entry is:
+
+```json
+[
+  {
+    "entry": 12,
+    "request": {
+      "origin": "OKC",
+      "destination": "FCO",
+      "adults": 3,
+      "cabin": "economy",
+      "currency": "USD",
+      "mode": "fixed-duration",
+      "nights": 10,
+      "departure": { "from": "2027-04-01", "through": "2027-05-10" }
+    }
+  }
+]
+```
+
+Use an optional `rpcId` only when the operation carries an opaque RPC name. It is used for
+matching and omitted from the result. Optional `truncated` and `minorUnitsPerMajor` describe
+the local capture. The importer discards URLs, headers, cookies, request bodies, authentication
+data, and unrelated entries. Its result can be recorded explicitly with `FlightStore.calendar`.
+
+### Destination watchlists and synthetic scheduling
+
+`FlightStore.watches.save(config)` persists a destination watch and its thresholds. Defaults
+are OKC discovery, SWO/TUL/ICT/DFW secondary airports, 10–14 nights, a 300-day horizon, and
+one adult. Set `adults`, `minNights`, `maxNights`, `bookingHorizonDays`, airports, currency,
+and both `discoveryThresholds` and `alertThresholds` per watch. Each threshold set accepts
+`absoluteMaxMinor`, `historicalDropMinor`, and `historicalDropPercent`.
+
+Call `watchWorkload(config, asOfDate)` before enqueueing or running anything. It estimates
+available calendar windows, budgeted calendar searches, covered date pairs, and the maximum
+possible secondary requests. `store.watches.enqueue(asOfDate)` snapshots one sweep per
+watch and date. Discovery jobs generate verification jobs only for promising calendar
+quotes. The comparison cap applies across all windows in that sweep.
+
+`runCalendarDryRun(store, { calendar, flights, maxJobs })` is an explicit, bounded queue
+worker. Both fixture arrays feed synthetic providers in job order. Verification matches exact
+flight requests. Only a fresh successful verification can create an alert. The SQLite alert
+outbox deduplicates by watch, itinerary, and group fare. Failed searches preserve the last
+priced observation as stale. Rates stop the worker and persist a cooldown. Unavailable work
+also stops the worker. There is no notification delivery or timer that starts a run.
+
+The worker lock prevents overlapping queue workers and allows interrupted running jobs to be
+requeued on the next invocation. Retried interrupted jobs reuse their original price baseline
+and may append another observation. Committing the job outcome and its queued comparisons or
+alert is atomic. Attempts that report failure are recorded without being automatically retried.
+Run the regressions with:
+
+```sh
+node --import tsx --test test/calendar-watch.test.ts test/calendar-flights.test.ts test/flight-orchestration.test.ts test/flights.test.ts
+```
+
 ## Remaining objectives
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.
