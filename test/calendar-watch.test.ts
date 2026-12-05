@@ -57,7 +57,7 @@ test("HAR validation emits only attested calendar entries and normalized prices"
     [
       "wrb.fr",
       "fixture-calendar",
-      JSON.stringify([null, [["2027-04-04", null, [[null, 800], "private-booking-value"]]]]),
+      JSON.stringify([null, [["2027-04-04", "2027-04-05", [[null, 800], "private-booking-value"]]]]),
     ],
   ]);
   const raw = `)]}'\n${Buffer.byteLength(frame)}\n${frame}`;

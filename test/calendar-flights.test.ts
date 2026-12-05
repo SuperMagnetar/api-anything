@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,8 +10,10 @@ import {
   FlightStore,
   parseCalendarResponse,
   planCalendarSearches,
+  runCalendarDryRun,
   runFlightSearchPlan,
   syntheticCalendarProvider,
+  watchWorkload,
 } from "../src/flights/index.js";
 
 const market = { origin: "ICT", destination: "FCO", adults: 3, cabin: "economy", currency: "USD" } as const;
@@ -27,7 +29,12 @@ const flexible: CalendarRequest = {
   departureDate: "2027-04-12",
   returning: { from: "2027-04-22", through: "2027-04-24" },
 };
-const row = (date: string, price?: number) => [date, null, price === undefined ? null : [[null, price]], 1];
+const row = (departureDate: string, returnDate: string, price?: number) => [
+  departureDate,
+  returnDate,
+  price === undefined ? null : [[null, price]],
+  1,
+];
 const rpc = (rows: unknown[], id = "GetCalendarPicker") => ["wrb.fr", id, JSON.stringify([null, rows])];
 const rpcError = (code: number) => ["wrb.fr", "GetCalendarPicker", null, null, null, [code]];
 const stream = (...frames: unknown[]) =>
@@ -48,47 +55,52 @@ const quote = (departureDate: string, returnDate: string, indicativeFareMinor: n
 
 test("calendar parser reads every matching RPC record and takes the cheapest duplicate date pair", () => {
   const body = stream(
-    [rpc([row("2027-04-12", 800), row("2027-04-13")]), rpc([row("2027-04-13", 1)], "other")],
-    [rpc([row("2027-04-12", 725.5)]), rpc([row("2027-04-14", 930)])],
+    [
+      rpc([row("2027-04-12", "2027-04-22", 800), row("2027-04-13", "2027-04-23")]),
+      rpc([row("2027-04-13", "2027-04-23", 1)], "other"),
+    ],
+    [rpc([row("2027-04-12", "2027-04-22", 725.5)]), rpc([row("2027-04-14", "2027-04-24", 930)])],
     [["di", 3]],
   );
   assert.deepEqual(parse(fixed, body), {
     status: "complete",
     quotes: [quote("2027-04-12", "2027-04-22", 72_550), quote("2027-04-14", "2027-04-24", 93_000)],
   });
-  assert.deepEqual(parse(flexible, stream([rpc([row("2027-04-23", 810)])])), {
+  assert.deepEqual(parse(flexible, stream([rpc([row("2027-04-12", "2027-04-23", 810)])])), {
     status: "complete",
     quotes: [quote("2027-04-12", "2027-04-23", 81_000)],
   });
   const named = parseCalendarResponse(fixed, {
     status: 200,
-    body: stream([rpc([row("2027-04-13", 700)], "fixture")]),
+    body: stream([rpc([row("2027-04-13", "2027-04-23", 700)], "fixture")]),
     rpcId: "fixture",
   });
   assert.equal(named.status, "complete");
 });
 
 test("partial, empty, malformed and failed calendar streams stay distinguishable", () => {
-  const usable = stream([rpc([row("2027-04-12", 800)])]);
+  const usable = stream([rpc([row("2027-04-12", "2027-04-22", 800)])]);
   const partial = { status: "partial", quotes: [quote("2027-04-12", "2027-04-22", 80_000)] };
   assert.deepEqual(parse(fixed, `${usable}50\n[["wrb.fr"`), partial);
   assert.deepEqual(parse(fixed, usable, true), partial);
-  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-12", 800)])], [rpcError(13)])), partial);
+  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-12", "2027-04-22", 800)])], [rpcError(13)])), partial);
   assert.deepEqual(parse(fixed, stream([rpc([])])), { status: "empty" });
-  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-12")])])), { status: "empty" });
-  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-15")])])), {
+  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-12", "2027-04-22")])])), { status: "empty" });
+  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-15", "2027-04-25")])])), {
     status: "transient-failure",
     reason: "invalid-response",
   });
   assert.deepEqual(parse(fixed, stream([rpc([])]), true), { status: "transient-failure", reason: "invalid-response" });
-  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-15", 1)])])), {
+  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-15", "2027-04-25", 1)])])), {
     status: "transient-failure",
     reason: "invalid-response",
   });
   assert.deepEqual(parse(fixed, stream([rpcError(13)])), { status: "transient-failure", reason: "provider-error" });
   assert.deepEqual(parse(fixed, stream([rpcError(1)])), { status: "cancelled" });
   assert.deepEqual(parse(fixed, `${usable}21\n<html>`), partial);
-  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-12", 800)])], [rpcError(8)])), { status: "rate-limited" });
+  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-12", "2027-04-22", 800)])], [rpcError(8)])), {
+    status: "rate-limited",
+  });
   assert.deepEqual(parseCalendarResponse(fixed, { status: 429, body: "", headers: { "Retry-After": "30" } }), {
     status: "rate-limited",
     retryAfterMs: 30_000,
@@ -97,6 +109,164 @@ test("partial, empty, malformed and failed calendar streams stay distinguishable
     status: "unavailable",
     reason: "access-required",
   });
+});
+
+type CapturedRow = [departureDate: string, returnDate: string, majorFare: number | null];
+const captured: { request: CalendarRequest; frames: (CapturedRow[] | null)[] }[] = JSON.parse(
+  readFileSync(new URL("./fixture/calendar-prices.json", import.meta.url), "utf8"),
+);
+
+function capturedBody(frames: (CapturedRow[] | null)[], complete = true): string {
+  const records = frames.map((rows, index) =>
+    JSON.stringify([
+      [
+        "wrb.fr",
+        null,
+        JSON.stringify(
+          rows
+            ? [null, rows.map(([from, through, fare]) => row(from, through, fare ?? undefined))]
+            : [[null, [], index, "", ""]],
+        ),
+      ],
+    ]),
+  );
+  if (complete) records.push(JSON.stringify([["e", records.length]]));
+  const framesWithLengths = records.map((record) => `${Buffer.byteLength(record) + 2}\n${record}\n`).join("");
+  return `)]}'\n\n${framesWithLengths}`;
+}
+
+test("captured fare rows decode in both modes, including streams with a metadata-only record", () => {
+  for (const { request, frames } of captured) {
+    const quotes = frames.flatMap((rows) =>
+      (rows ?? []).flatMap(([from, through, fare]) => (fare === null ? [] : [quote(from, through, fare * 100)])),
+    );
+    assert.deepEqual(parse(request, capturedBody(frames)), { status: "complete", quotes });
+    assert.deepEqual(parse(request, capturedBody(frames, false)), { status: "partial", quotes });
+  }
+  assert.deepEqual(parse(fixed, capturedBody([null])), {
+    status: "transient-failure",
+    reason: "invalid-response",
+  });
+  assert.deepEqual(parse(fixed, stream([rpc([row("2027-04-12", "2027-04-23", 800)])])), {
+    status: "transient-failure",
+    reason: "invalid-response",
+  });
+  assert.deepEqual(parse(flexible, stream([rpc([row("2027-04-13", "2027-04-23", 800)])])), {
+    status: "transient-failure",
+    reason: "invalid-response",
+  });
+});
+
+test("captured flexible-return prices feed bounded multi-airport comparisons offline", async (context) => {
+  const sample = captured.find(({ request }) => request.mode === "flexible-return")!;
+  const { request, frames } = sample;
+  assert.ok(request.mode === "flexible-return");
+  const { origin, destination, adults, cabin, currency, departureDate, returning } = request;
+  const store = new FlightStore(":memory:");
+  context.after(() => store.close());
+  const provider = syntheticCalendarProvider([parse(request, capturedBody(frames))]);
+  const result = await discoverCalendarDeals(store, provider, {
+    mode: "flexible-return",
+    departureDate,
+    returning,
+    adults,
+    cabin,
+    currency,
+    rules: [
+      {
+        route: { origin, destination },
+        thresholds: { absoluteMaxMinor: 140_000 },
+        comparisons: [
+          { origin: "DFW", destination },
+          { origin: "ICT", destination },
+        ],
+      },
+    ],
+    asOfDate: departureDate,
+    bookingHorizonDays: 60,
+    minNights: 30,
+    maxNights: 59,
+    maxCalendarSearches: 1,
+    maxComparisons: 2,
+    minIntervalMs: 0,
+  });
+  assert.deepEqual(
+    result.deals.map(({ quote }) => quote),
+    [quote("2027-09-01", "2027-10-10", 138_600)],
+  );
+  assert.deepEqual(
+    result.comparisonQueue.map(({ origin, departureDate, returnDate }) => [origin, departureDate, returnDate]),
+    [
+      ["DFW", "2027-09-01", "2027-10-10"],
+      ["ICT", "2027-09-01", "2027-10-10"],
+    ],
+  );
+});
+
+test("a saved flexible-return watch verifies comparisons from captured fare rows", async (context) => {
+  const { request, frames } = captured.find(({ request }) => request.mode === "flexible-return")!;
+  assert.ok(request.mode === "flexible-return");
+  const store = new FlightStore(":memory:");
+  context.after(() => store.close());
+  const watch = store.watches.save({
+    id: "auckland",
+    destination: request.destination,
+    discoveryAirport: request.origin,
+    departureDate: request.departureDate,
+    secondaryAirports: ["DFW", "ICT"],
+    minNights: 30,
+    maxNights: 59,
+    bookingHorizonDays: 59,
+    discoveryThresholds: { absoluteMaxMinor: 140_000 },
+    alertThresholds: { absoluteMaxMinor: 145_000 },
+    maxComparisons: 2,
+    minIntervalMs: 0,
+  });
+  const workload = watchWorkload(watch, request.departureDate);
+  assert.deepEqual(workload.requests, [request]);
+  assert.equal(workload.datePairs, 30);
+  assert.equal(watchWorkload(watch, "2027-09-02").calendarSearches, 0);
+  assert.equal(store.watches.enqueue(request.departureDate), 1);
+  assert.equal(store.watches.enqueue(request.departureDate), 0);
+
+  const run = await runCalendarDryRun(store, {
+    calendar: [parse(request, capturedBody(frames))],
+    flights: [
+      {
+        status: "success",
+        options: [
+          {
+            groupFareMinor: 140_000,
+            quoteKind: "round-trip-from-outbound",
+            outbound: { origin: "DFW", destination: request.destination },
+          },
+        ],
+      },
+      { status: "empty" },
+    ],
+    maxJobs: 3,
+  });
+  assert.equal(run.stopped, "completed");
+  assert.equal(run.processed, 3);
+  assert.deepEqual(
+    store.watches.jobs().map(({ kind, outcome }) => [kind, outcome]),
+    [
+      ["discovery", "complete"],
+      ["verification", "success"],
+      ["verification", "empty"],
+    ],
+  );
+  assert.deepEqual(
+    store.watches
+      .alerts(watch.id)
+      .map(({ request, groupFareMinor }) => [
+        request.origin,
+        request.departureDate,
+        request.returnDate,
+        groupFareMinor,
+      ]),
+    [["DFW", "2027-09-01", "2027-10-10", 140_000]],
+  );
 });
 
 const plan: CalendarDealPlan = {

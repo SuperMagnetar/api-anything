@@ -8,8 +8,6 @@ import {
   type CalendarResponse,
   calendarQuoteSchema,
   calendarRequestSchema,
-  epochDay,
-  isoDate,
   normalizeCalendarResponse,
   quoteWithin,
 } from "./model.js";
@@ -87,25 +85,33 @@ export function parseCalendarResponse(
         partial = true;
         continue;
       }
+      // A streamed result can end with an RPC record carrying only metadata.
+      if (
+        Array.isArray(payload) &&
+        payload.length === 1 &&
+        Array.isArray(payload[0]) &&
+        Number.isInteger(payload[0][2])
+      )
+        continue;
       if (!Array.isArray(payload) || !Array.isArray(payload[1])) {
         partial = true;
         continue;
       }
       recognized = true;
       for (const row of payload[1]) {
-        if (!Array.isArray(row) || typeof row[0] !== "string" || !/^\d{4}-\d\d-\d\d$/.test(row[0])) {
+        if (!Array.isArray(row)) {
           partial = true;
           continue;
         }
         const hasFare = row[2] != null;
         const price = hasFare ? row[2]?.[0]?.[1] : 0;
-        if (typeof price !== "number" || !Number.isFinite(price) || price < 0 || !Number.isFinite(epochDay(row[0]))) {
+        if (typeof price !== "number" || !Number.isFinite(price) || price < 0) {
           partial = true;
           continue;
         }
         const quote = calendarQuoteSchema.safeParse({
-          departureDate: request.mode === "fixed-duration" ? row[0] : request.departureDate,
-          returnDate: request.mode === "fixed-duration" ? isoDate(epochDay(row[0]) + request.nights) : row[0],
+          departureDate: row[0],
+          returnDate: row[1],
           indicativeFareMinor: Math.round(price * scale),
         });
         if (!quote.success || !quoteWithin(request, quote.data)) partial = true;
@@ -118,20 +124,34 @@ export function parseCalendarResponse(
   const trimmed = body.trim();
   const text = trimmed.startsWith(XSSI) ? trimmed.slice(XSSI.length).trimStart() : trimmed;
   // Like the core chunk decoder, locate the JSON boundary independently of byte/character length.
-  const prefix = /\s*\d+[ \t]*\r?\n\s*/y;
+  const prefix = /\s*(\d+)[ \t]*\r?\n\s*/y;
   const framed = /^\d+[ \t]*\r?\n/.test(text);
+  let pickerFraming: boolean | undefined;
+  let terminal = false;
   for (let i = 0; i < text.length; ) {
+    let length: number | undefined;
     if (framed) {
       prefix.lastIndex = i;
-      if (!prefix.exec(text)) {
+      const match = prefix.exec(text);
+      if (!match) {
         partial = true;
         break;
       }
+      length = Number(match[1]);
       i = prefix.lastIndex;
     }
     try {
       const end = jsonValueEnd(text, i);
-      const stop = accept(parseJson(text.slice(i, end)));
+      const record = text.slice(i, end);
+      const frame = parseJson(record);
+      if (length !== undefined) {
+        // The captured framing counts two newline bytes along with each JSON record.
+        const matches = length === Buffer.byteLength(record) + 2;
+        pickerFraming ??= matches;
+        if (pickerFraming && !matches) partial = true;
+        terminal = Array.isArray(frame) && Array.isArray(frame[0]) && frame[0][0] === "e";
+      }
+      const stop = accept(frame);
       if (stop) return stop;
       i = end;
     } catch {
@@ -144,6 +164,7 @@ export function parseCalendarResponse(
     }
   }
 
+  if (pickerFraming && !terminal) partial = true;
   if (quotes.length)
     return normalizeCalendarResponse(request, { status: partial || failure ? "partial" : "complete", quotes });
   if (failure) return failure;

@@ -204,6 +204,54 @@ comparison. The runs differ in order, time, and coverage. The interrupted sample
 show a substantial improvement, so the QUIC flag remains an internal diagnostic option.
 No transport environment variable or production REST rollout was added.
 
+## Combined results in the custom installation
+
+For a round-trip RPC operation using the top-list path `[0][0][2][2][0]`, use
+`[0][0][2][2,3][0]` to return both lists from one search. Keep the existing
+`pick` fields and remove the learned `response.shape` when cloning the
+operation as `roundtrip-all`. The result is a single list in Google's order
+(top first, then other). Prices are group quotes for the outbound options.
+A return selection is needed for a finalized itinerary.
+
+### Fresh installation
+
+Use this branch with Node.js 22 and Chromium. From the checkout, install dependencies and build
+with `npm install` and `npm run build`. Keep the runtime home outside the checkout. The command
+below learns a local operation from two browser runs and may replay the learned request for
+validation. Run it only when live Google access is appropriate. Stop on a throttle or access
+challenge and honor any server-provided wait. Choose two future date pairs if the example dates
+have expired.
+
+```sh
+npm run cli -- add google-flights-live roundtrip-all \
+  --trigger 'https://www.google.com/travel/flights/search?apiAnything=roundTrip&origin={origin}&destination={destination}&departureDate={departureDate}&returnDate={returnDate}&adults={adults}' \
+  --match method=POST --match host=www.google.com \
+  --match path=/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetShoppingResults \
+  --example origin=DFW --example destination=FCO --example departureDate=2027-04-12 \
+  --example returnDate=2027-04-22 --example adults=1 \
+  --example2 origin=OKC --example2 destination=CDG --example2 departureDate=2027-04-13 \
+  --example2 returnDate=2027-04-23 --example2 adults=3 \
+  --min adults=1 --max adults=9 \
+  --extract '[0][0][2][2,3][0]' \
+  --pick 'airline=[0][1],price=[1][0][1],from=[0][3],to=[0][6],departureTime=[0][5],arrivalDate=[0][7],arrivalTime=[0][8],durationMinutes=[0][9],via=[0][13][*][1]'
+```
+
+Inspect the saved `roundtrip-all` operation in
+`${API_ANYTHING_HOME:-$HOME/.api-anything}/sites/google-flights-live.json`. It should be read-only,
+with two positions each for `origin` and `destination`, and one each for `departureDate`,
+`returnDate` and `adults`. Set that operation's `minTier` to `3` if learning selected a lower tier
+and you want the browser route used by this checkpoint. Keep the generated file local.
+
+To add the combined operation to a machine with a working local `roundtrip`, back up its site
+file and clone that operation as `roundtrip-all` using the recipe above. Leave the other operations
+in place. This path requires no capture. Verify the installation with a dry run before making
+a live call. Dry-run output may contain local request details, so keep it private.
+
+```sh
+npm run cli -- call google-flights-live roundtrip-all \
+  origin=DFW destination=FCO departureDate=2027-04-12 returnDate=2027-04-22 adults=3 --dry
+```
+
 ## Flight monitoring library
 
 The custom branch exports `api-anything/flights` as a separate Node.js library. The core CLI,
@@ -333,13 +381,11 @@ It plans one operation per fixed duration, or return windows for one fixed depar
 
 The offline `parseCalendarResponse` reads all matching RPC records in a length-prefixed
 body, deduplicates date pairs by their minimum fare, and retains usable rows from a partial
-response. It uses the repository's existing calendar date and fare slots. The normalized
-request gives the meaning of the row's active date and the other leg. USD defaults to 100
-minor units per major unit. Other currencies require an explicit scale. Only an intact,
-recognized response can produce a valid empty result. Rate limits and access failures
-take precedence over collected quotes. The round-trip decoder is verified with synthetic
-frames. A live request adapter and verification of the round-trip wire layout remain out
-of scope for this checkpoint. Original HARs and raw payloads are excluded from the fixtures.
+response. Each pricing row carries both dates. The decoder checks them against the requested
+duration and date window or the fixed departure and return window. USD defaults to 100
+minor units per major unit. Other currencies require an explicit scale. Only an intact
+response with a recognized row list can produce a valid empty result. Rate limits and access
+failures take precedence over collected quotes. A live request adapter remains deferred.
 
 `FlightStore.calendar` records normalized calendar attempts and price rows in SQLite.
 History is keyed by provider, route, party, cabin, currency, and date pair. It includes
@@ -363,16 +409,29 @@ node --import tsx --test test/calendar-flights.test.ts test/flights.test.ts test
 
 ### Local HAR validation
 
-The capture summary establishes the calendar endpoint, multi-record responses, fixed durations
-of 10–15 nights, a window of at least 61 departure dates, and the flexible-return picker mode.
-It does not establish the exact round-trip payload layout. The offline parser's nested
-`wrb.fr` payload slot, row-array position and date/fare slots follow the existing one-way
-recipe. Synthetic round-trip fixtures test those assumptions and the interpretation of the
-row date in each mode. Missing fares, duplicate prices, incomplete framing, in-band failures,
-and the price's currency scale have synthetic coverage. Round-trip wire slots, captured
-framing boundaries, and whether every price represents the configured passenger group still
-need local verification against suitable captures. Unequal minimum and maximum durations
-remain unverified. The planner emits uniform-duration requests separately.
+The two HARs contain 58 calendar POSTs. The smaller capture yielded 131 priced date pairs
+in three HTTP 200 responses. One ends at a frame boundary without the terminal control
+record and is treated as partial. The larger yielded 1,813 priced date pairs in 52 successful
+responses and had three entries without an HTTP response. The decoder matched every priced
+pair and amount against an independent offline extraction. The fixtures retain a few date
+pairs and amounts from both captures, including an unpriced row.
+
+The form field `f.req` is a JSON array whose second element is itself a JSON string.
+Inside that string-decoded array, index 2 is the inclusive departure range, index 3 is
+the optional inclusive return range, and index 4 is the optional duration range. Fixed-duration
+requests used equal bounds from 10 through 15 nights; flexible returns used a single-day
+departure range and an explicit return range. The observed passenger vector was `[1,0,0,0]`.
+These captures do not establish how fare amounts scale for multiple passengers or how unequal
+duration bounds behave.
+
+The response begins with an XSSI prefix. The captured numeric prefixes were the JSON record
+byte length plus two newline bytes. A frame can carry one price row or several. Each price
+record has a null RPC name and a string-encoded JSON payload in `wrb.fr[2]`. The payload's
+second element holds the rows. Each row has departure at index 0, return at index 1, and
+the major-unit fare at `row[2][0][1]` when priced. Metadata-only RPC records and trailing
+control frames carry no fares. The decoder expects a terminal control frame for the captured
+length format. An offline regression carries the captured flexible-return
+prices through thresholding and exact-date comparisons for multiple airports.
 
 Build first, then inspect a local HAR and optionally import entries using a normalized manifest.
 The utility reads files locally and writes only sanitized JSON to stdout. Keep both the HAR and
@@ -417,7 +476,9 @@ data, and unrelated entries. Its result can be recorded explicitly with `FlightS
 `FlightStore.watches.save(config)` persists a destination watch and its thresholds. Defaults
 are OKC discovery, SWO/TUL/ICT/DFW secondary airports, 10–14 nights, a 300-day horizon, and
 one adult. Set `adults`, `minNights`, `maxNights`, `bookingHorizonDays`, airports, currency,
-and both `discoveryThresholds` and `alertThresholds` per watch. Each threshold set accepts
+and both `discoveryThresholds` and `alertThresholds` per watch. Set `departureDate` to watch
+flexible returns for one departure. The sweep clips return windows to the watch’s night bounds
+and booking horizon and skips a departure that has already passed. Each threshold set accepts
 `absoluteMaxMinor`, `historicalDropMinor`, and `historicalDropPercent`.
 
 Call `watchWorkload(config, asOfDate)` before enqueueing or running anything. It estimates

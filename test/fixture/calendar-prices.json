@@ -1,0 +1,50 @@
+[
+  {
+    "request": {
+      "origin": "OKC",
+      "destination": "AKL",
+      "adults": 1,
+      "cabin": "economy",
+      "currency": "USD",
+      "mode": "fixed-duration",
+      "nights": 10,
+      "departure": {
+        "through": "2027-04-30",
+        "from": "2027-03-01"
+      }
+    },
+    "frames": [[["2027-03-21", "2027-03-31", 1316]], [["2027-04-25", "2027-05-05", 1654]], null]
+  },
+  {
+    "request": {
+      "origin": "OKC",
+      "destination": "AKL",
+      "adults": 1,
+      "cabin": "economy",
+      "currency": "USD",
+      "mode": "fixed-duration",
+      "nights": 11,
+      "departure": {
+        "through": "2027-10-30",
+        "from": "2027-10-01"
+      }
+    },
+    "frames": [[["2027-10-28", "2027-11-08", null], ["2027-10-16", "2027-10-27", 1556]]]
+  },
+  {
+    "request": {
+      "origin": "OKC",
+      "destination": "AKL",
+      "adults": 1,
+      "cabin": "economy",
+      "currency": "USD",
+      "mode": "flexible-return",
+      "departureDate": "2027-09-01",
+      "returning": {
+        "from": "2027-10-01",
+        "through": "2027-10-30"
+      }
+    },
+    "frames": [[["2027-09-01", "2027-10-10", 1386]], [["2027-09-01", "2027-10-26", 1506]], null]
+  }
+]

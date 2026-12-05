@@ -14,6 +14,7 @@ export const calendarWatchSchema = z
     adults: adults.default(1),
     cabin: cabin.default("economy"),
     currency: currency.default("USD"),
+    departureDate: z.iso.date().optional(),
     minNights: wholeAmount.max(365).default(10),
     maxNights: wholeAmount.max(365).default(14),
     bookingHorizonDays: wholeAmount.max(730).default(300),
@@ -34,8 +35,7 @@ export type CalendarWatchInput = z.input<typeof calendarWatchSchema>;
 export function watchPlan(watch: CalendarWatch, asOfDate: string): CalendarDealPlan {
   const start = z.iso.date().parse(asOfDate);
   const end = isoDate(Math.min(epochDay("9999-12-31"), epochDay(start) + watch.bookingHorizonDays));
-  return {
-    mode: "fixed-duration",
+  const common = {
     rules: [
       {
         route: { origin: watch.discoveryAirport, destination: watch.destination },
@@ -47,7 +47,6 @@ export function watchPlan(watch: CalendarWatch, asOfDate: string): CalendarDealP
     ],
     asOfDate: start,
     bookingHorizonDays: watch.bookingHorizonDays,
-    departure: { from: start, through: end },
     returning: { from: start, through: end },
     minNights: watch.minNights,
     maxNights: watch.maxNights,
@@ -58,6 +57,9 @@ export function watchPlan(watch: CalendarWatch, asOfDate: string): CalendarDealP
     maxComparisons: watch.maxComparisons,
     minIntervalMs: watch.minIntervalMs,
   };
+  return watch.departureDate
+    ? { ...common, mode: "flexible-return", departureDate: watch.departureDate }
+    : { ...common, mode: "fixed-duration", departure: { from: start, through: end } };
 }
 
 export function watchWorkload(input: CalendarWatchInput, asOfDate: string) {
@@ -68,10 +70,9 @@ export function watchWorkload(input: CalendarWatchInput, asOfDate: string) {
   for (const request of planCalendarSearches(watchPlan(watch, asOfDate))) {
     windows++;
     if (requests.length >= watch.maxCalendarSearches) continue;
-    if (request.mode === "fixed-duration") {
-      requests.push(request);
-      datePairs += epochDay(request.departure.through) - epochDay(request.departure.from) + 1;
-    }
+    requests.push(request);
+    const range = request.mode === "fixed-duration" ? request.departure : request.returning;
+    datePairs += epochDay(range.through) - epochDay(range.from) + 1;
   }
   const secondaryAirports = new Set(
     watch.secondaryAirports.filter((a) => a !== watch.destination && a !== watch.discoveryAirport),

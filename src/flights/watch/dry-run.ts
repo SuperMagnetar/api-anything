@@ -39,20 +39,21 @@ export async function runCalendarDryRun(
       const job = store.watches.claimNext();
       if (!job) break;
       if (job.kind === "discovery") {
-        if (job.request.mode !== "fixed-duration") throw new Error("unsupported queued discovery request");
-        const plan = watchPlan(job.watch, job.sweep);
+        const { request } = job;
+        const plan = { ...watchPlan(job.watch, job.sweep), maxCalendarSearches: 1 };
         const boundary = store.watches.baseline(job.id, store.calendar.historyBoundary());
         const run = await discoverCalendarDeals(
           store,
           calendar,
-          {
-            ...plan,
-            mode: "fixed-duration",
-            departure: job.request.departure,
-            minNights: job.request.nights,
-            maxNights: job.request.nights,
-            maxCalendarSearches: 1,
-          },
+          request.mode === "fixed-duration"
+            ? {
+                ...plan,
+                mode: request.mode,
+                departure: request.departure,
+                minNights: request.nights,
+                maxNights: request.nights,
+              }
+            : { ...plan, mode: request.mode, departureDate: request.departureDate, returning: request.returning },
           signal,
           boundary,
         );
