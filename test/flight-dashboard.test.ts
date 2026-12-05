@@ -169,7 +169,18 @@ test("Chromium renders the dashboard and saves a watch at desktop and mobile wid
     await page.getByRole("button", { name: "Save watch", exact: true }).click();
     await page.getByRole("heading", { name: "Tokyo" }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    for (const [link, heading] of [
+      ["Overview", "Flight overview"],
+      ["Fare calendar", "Fare calendar"],
+      ["Watchlist", "Destination watchlist"],
+      ["Search queue", "Search queue"],
+      ["Alerts", "Alerts"],
+      ["Settings", "Settings"],
+    ]) {
+      await page.getByRole("link", { name: link, exact: true }).click();
+      await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, heading);
+    }
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
