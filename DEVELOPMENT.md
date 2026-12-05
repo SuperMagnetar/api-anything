@@ -148,6 +148,36 @@ signature had already occurred in headless Chromium. This single sequential pair
 attribute either failure to the display mode. No runtime change is justified by these
 results, and live reliability remains insufficient for automated monitoring.
 
+## Transport comparison (2026-12-05)
+
+The guarded trigger runner accepts `disableQuic: true` to pass Chromium `--disable-quic`
+for a diagnostic launch. The normal launch is unchanged. The offline browser test checks
+the effective launch flag in Chromium and verifies that returning to default removes it.
+An attached browser cannot use this option.
+
+Four attempts used the same native-UA headless Chromium binary and VM, a fresh private profile
+per attempt, and eight-second pauses. For each origin, the search was FCO, April 12–22, 2027,
+three adults in economy. Order was ICT default, ICT QUIC-disabled, DFW QUIC-disabled, DFW
+default. Each attempt sent one matching request. CDP observed HTTP 200 in all four cases.
+
+| Origin | Launch | Protocol | Headers | CDP transfer bytes | Body bytes | Total | Outcome |
+|---|---|---|---:|---:|---:|---:|---|
+| ICT | Default | HTTP/3 | 3.64 s | — | — | 9.64 s | Cancelled at 3.82 s, body unavailable |
+| ICT | QUIC disabled | HTTP/2 | 3.49 s | 6,951 | 30,366 | 4.67 s | 6 options, lowest group quote $2,569 |
+| DFW | QUIC disabled | HTTP/2 | 4.27 s | 14,489 | 79,033 | 5.12 s | 8 options, lowest group quote $2,244 |
+| DFW | Default | HTTP/3 | 3.77 s | — | — | 9.40 s | Cancelled at 3.91 s, body unavailable |
+
+CDP emitted `loadingFinished` for both HTTP/2 requests before Playwright collected their bodies.
+For HTTP/3, CDP emitted `loadingFailed` with `canceled: true` and `ERR_ABORTED` before teardown.
+The cancelled requests had no completion byte count or readable RPC body. No access challenge,
+rate limit, or explicit transport protocol error surfaced. The VM interface reported zero
+receive/transmit errors and drops after the comparison. These counters cover the local link
+and cannot establish whether network loss occurred elsewhere.
+
+Both pairs favor HTTP/2 in this sample. Previous HTTP/3 searches also completed, and this
+small comparison cannot attribute the cancellations to QUIC or packet loss. Keep the flag
+diagnostic and leave the service transport defaults in place.
+
 ## Remaining objectives
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.

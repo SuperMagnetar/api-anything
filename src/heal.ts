@@ -722,7 +722,7 @@ export async function runOpTrigger(
   site: string,
   op: Operation,
   args: Args,
-  o: { intercept?: boolean; headless?: boolean; nativeUserAgent?: boolean } = {},
+  o: { intercept?: boolean; headless?: boolean; nativeUserAgent?: boolean; disableQuic?: boolean } = {},
 ): Promise<TriggerRun> {
   const refused = triggerRefusal(op.trigger, args);
   if (refused) throw new Error(`not opening ${op.name}'s page: ${refused}`);
@@ -757,6 +757,7 @@ export async function runOpTrigger(
     profileDir: profileDir(),
     headless: o.headless,
     nativeUserAgent: o.nativeUserAgent,
+    disableQuic: o.disableQuic,
     intercept,
     match: isHit,
     ...(op.readOnly && isRoundTripTrigger(op.trigger.url) ? { ready } : {}),

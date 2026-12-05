@@ -10,6 +10,7 @@ import {
   browserAvailable,
   closeBrowser,
   headlessUserAgent,
+  openBrowser,
   pageFetch,
   runTrigger,
   takenOver,
@@ -394,6 +395,20 @@ describe("browser", { skip: !browserAvailable() && "no Chromium browser installe
     for (const junk of ["{not json", JSON.stringify({ key: kept.key, ua: "HeadlessChrome/1" })]) {
       writeFileSync(file, junk);
       assert.equal(await headlessUserAgent(), probed, junk);
+    }
+  });
+
+  test("the QUIC diagnostic passes a launch flag only to the selected browser", async () => {
+    for (const disableQuic of [true, false]) {
+      const context = await openBrowser({ profileDir, disableQuic });
+      const page = await context.newPage();
+      try {
+        await page.goto("chrome://version");
+        const commandLine = await page.locator("#command_line").innerText();
+        assert.equal(/(?:^|\s)--disable-quic(?:\s|$)/.test(commandLine), disableQuic);
+      } finally {
+        await page.close();
+      }
     }
   });
 });

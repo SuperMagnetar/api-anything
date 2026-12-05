@@ -1640,6 +1640,11 @@ URLs and Playwright URLs or request bodies; page lifecycle events remain visible
 A script initiator identifies how the request started, which alone does not identify what called
 off the request.
 
+For an isolated transport comparison, the internal guarded trigger runner accepts
+`disableQuic: true`. It passes Chromium `--disable-quic` on that launch. The default
+launch is unchanged, and an attached browser cannot accept the option. CDP's response
+protocol shows what the browser actually negotiated.
+
 For HTML-only pages, `response.format:
 "html"` with a selector recipe `{ items: "<css>", fields: { name: "<css>[@attr]" } }` parsed
 in Node; a field written `all:<css>[@attr]` returns every match as a list (a book's genres). An

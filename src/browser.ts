@@ -288,14 +288,17 @@ export function openBrowser({
   profileDir,
   headless = true,
   nativeUserAgent = false,
+  disableQuic = false,
 }: {
   profileDir: string;
   headless?: boolean;
   nativeUserAgent?: boolean;
+  disableQuic?: boolean;
 }): Promise<BrowserContext> {
   const cdp = attachSetting();
+  if (cdp && disableQuic) throw new Error("the QUIC diagnostic requires a browser launched by API Anything");
   const mode = headless ? (nativeUserAgent ? "headless-native" : "headless") : "headed";
-  const key = cdp ? `attached ${cdp}` : `${mode} ${profileDir}`;
+  const key = cdp ? `attached ${cdp}` : `${mode}${disableQuic ? "-without-quic" : ""} ${profileDir}`;
   if (current && current.key === key) {
     if (users === 0) scheduleIdleClose();
     return current.ctx;
@@ -324,6 +327,7 @@ export function openBrowser({
     const c = await launch(profileDir, {
       executablePath: browserChoice()?.bin,
       headless,
+      ...(disableQuic ? { args: ["--disable-quic"] } : {}),
       userAgent: headless && !nativeUserAgent ? headlessUA : undefined,
       viewport: headless ? undefined : null,
       // A service worker's fetches bypass routing (so write interception) and hide requests from capture.
@@ -1134,6 +1138,8 @@ export interface TriggerOptions {
   headless?: boolean;
   /** Use Chromium's own user agent in either mode for a browser comparison. */
   nativeUserAgent?: boolean;
+  /** Disable QUIC for this diagnostic launch only. */
+  disableQuic?: boolean;
   profileDir: string;
   /**
    * requests it matches are aborted before leaving the browser (in any tab the run opens) and
