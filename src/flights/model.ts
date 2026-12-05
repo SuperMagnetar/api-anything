@@ -43,9 +43,7 @@ const flightOption = z.object({
   }),
 });
 
-export const flightResponseSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("success"), options: z.array(flightOption).min(1) }),
-  z.object({ status: z.literal("empty") }),
+export const flightFailureSchemas = [
   z.object({
     status: z.literal("transient-failure"),
     reason: z.enum(["transport", "invalid-response", "provider-error", "operation-error"]),
@@ -56,6 +54,12 @@ export const flightResponseSchema = z.discriminatedUnion("status", [
     status: z.literal("unavailable"),
     reason: z.enum(["unsupported-request", "operation-unavailable", "access-required", "browser-unavailable"]),
   }),
+] as const;
+
+export const flightResponseSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("success"), options: z.array(flightOption).min(1) }),
+  z.object({ status: z.literal("empty") }),
+  ...flightFailureSchemas,
 ]);
 
 export type FlightOption = z.infer<typeof flightOption>;

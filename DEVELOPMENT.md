@@ -315,6 +315,52 @@ node examples/flight-search.mjs /tmp/synthetic-flight-demo.sqlite --sale
 node --import tsx --test test/flight-orchestration.test.ts test/flights.test.ts
 ```
 
+## Calendar-first fare discovery
+
+`api-anything/flights` now exports a calendar provider interface, an offline parser,
+and `discoverCalendarDeals(store, provider, plan)`. Calendar quotes are indicative
+price observations. The exact-date flight provider remains the path for detailed
+flight options.
+
+The capture summary for `GetCalendarPicker` recorded 55 calendar requests, 52 HTTP 200
+responses, and 1,813 unique priced date pairs in the second capture. Fixed-duration requests
+covered at least 61 departure dates and used equal duration bounds from 10 to 15 nights.
+Selecting a departure switched the picker to flexible returns. The observed horizon ended
+November 7, 2027, about 337 days after capture. These are observations from one capture
+period. Set `asOfDate` and `bookingHorizonDays` explicitly for a plan. The planner clips
+both legs to the inclusive horizon and splits searches into windows of at most 61 dates.
+It plans one operation per fixed duration, or return windows for one fixed departure.
+
+The offline `parseCalendarResponse` reads all matching RPC records in a length-prefixed
+body, deduplicates date pairs by their minimum fare, and retains usable rows from a partial
+response. It uses the repository's existing calendar date and fare slots. The normalized
+request gives the meaning of the row's active date and the other leg. USD defaults to 100
+minor units per major unit. Other currencies require an explicit scale. Only an intact,
+recognized response can produce a valid empty result. Rate limits and access failures
+take precedence over collected quotes. The round-trip decoder is verified with synthetic
+frames. A live request adapter and verification of the round-trip wire layout remain out
+of scope for this checkpoint. Original HARs and raw payloads are excluded from the fixtures.
+
+`FlightStore.calendar` records normalized calendar attempts and price rows in SQLite.
+History is keyed by provider, route, party, cabin, currency, and date pair. It includes
+partial observations for inspection. Deal detection uses complete calendar responses and
+compares against the last complete price for the exact date pair. A route may set an
+absolute fare ceiling, a minimum historical drop in minor units or percent, or a
+combination. Every configured threshold must pass. Historical thresholds require a
+priced baseline, and stale or partial data does not queue comparisons.
+
+Deal discovery returns a bounded, deduplicated `comparisonQueue` of exact-date flight
+requests on the secondary airports configured for each primary route. It never executes
+that queue itself. Calendar discovery and flight orchestration share provider locks,
+minimum-interval history, and persisted cooldowns when they use the same provider ID
+and database. Separate budgets cap calendar operations and queued comparisons.
+
+Run the synthetic calendar, flight, and orchestration tests offline:
+
+```sh
+node --import tsx --test test/calendar-flights.test.ts test/flights.test.ts test/flight-orchestration.test.ts
+```
+
 ## Remaining objectives
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.

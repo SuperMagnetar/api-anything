@@ -1,0 +1,151 @@
+import { botWall, retryAfter, signInForm } from "../../classify.js";
+import { jsonValueEnd, parseJson } from "../../codec.js";
+import { XSSI } from "../../extract.js";
+import { MAX_BODY_BYTES } from "../../http.js";
+import {
+  type CalendarQuote,
+  type CalendarRequest,
+  type CalendarResponse,
+  calendarQuoteSchema,
+  calendarRequestSchema,
+  epochDay,
+  isoDate,
+  normalizeCalendarResponse,
+  quoteWithin,
+} from "./model.js";
+
+const invalid = { status: "transient-failure", reason: "invalid-response" } as const;
+
+function rate(headers: Record<string, string>): CalendarResponse {
+  const key = Object.keys(headers).find((name) => name.toLowerCase() === "retry-after");
+  const wait = retryAfter(key ? { "retry-after": headers[key]! } : {}).ms;
+  return wait === undefined ? { status: "rate-limited" } : { status: "rate-limited", retryAfterMs: Math.round(wait) };
+}
+
+/** An offline decoder for the date and fare slots of GetCalendarPicker's RPC frames. */
+export function parseCalendarResponse(
+  input: CalendarRequest,
+  {
+    status,
+    body,
+    headers = {},
+    truncated = false,
+    rpcId,
+    minorUnitsPerMajor,
+  }: {
+    status: number;
+    body: string;
+    headers?: Record<string, string>;
+    truncated?: boolean;
+    rpcId?: string;
+    minorUnitsPerMajor?: number;
+  },
+): CalendarResponse {
+  const request = calendarRequestSchema.parse(input);
+  if (status === 429) return rate(headers);
+  if (status === 401 || status === 451) return { status: "unavailable", reason: "access-required" };
+  if (Buffer.byteLength(body) > MAX_BODY_BYTES) return invalid;
+  if (botWall({ status, headers, body }, true) || (/^\s*</.test(body) && signInForm(body)))
+    return { status: "unavailable", reason: "access-required" };
+  if (status >= 400) {
+    const retry = rate(headers);
+    if (retry.status === "rate-limited" && retry.retryAfterMs) return retry;
+  }
+  if (status === 403) return { status: "unavailable", reason: "access-required" };
+  if (status >= 500) return { status: "transient-failure", reason: "provider-error" };
+  if (status !== 200) return invalid;
+
+  const scale = minorUnitsPerMajor ?? (request.currency === "USD" ? 100 : undefined);
+  if (scale === undefined || !Number.isSafeInteger(scale) || scale <= 0)
+    return { status: "unavailable", reason: "unsupported-request" };
+
+  const quotes: CalendarQuote[] = [];
+  let recognized = false;
+  let partial = truncated;
+  let failure: CalendarResponse | undefined;
+  const accept = (frame: unknown) => {
+    const pending = [frame];
+    while (pending.length) {
+      const entry = pending.pop();
+      if (!Array.isArray(entry)) continue;
+      if (entry[0] !== "wrb.fr") {
+        for (let i = entry.length - 1; i >= 0; i--) if (Array.isArray(entry[i])) pending.push(entry[i]);
+        continue;
+      }
+      if (rpcId !== undefined ? entry[1] !== rpcId : entry[1] != null && entry[1] !== "GetCalendarPicker") continue;
+      const code = Array.isArray(entry[5]) ? entry[5][0] : undefined;
+      if (entry[2] == null && typeof code === "number" && code !== 0) {
+        if (code === 8) return rate(headers);
+        if (code === 7 || code === 16) return { status: "unavailable", reason: "access-required" } as const;
+        failure = code === 1 ? { status: "cancelled" } : { status: "transient-failure", reason: "provider-error" };
+        continue;
+      }
+      let payload: unknown;
+      try {
+        payload = typeof entry[2] === "string" ? parseJson(entry[2]) : entry[2];
+      } catch {
+        partial = true;
+        continue;
+      }
+      if (!Array.isArray(payload) || !Array.isArray(payload[1])) {
+        partial = true;
+        continue;
+      }
+      recognized = true;
+      for (const row of payload[1]) {
+        if (!Array.isArray(row) || typeof row[0] !== "string" || !/^\d{4}-\d\d-\d\d$/.test(row[0])) {
+          partial = true;
+          continue;
+        }
+        const hasFare = row[2] != null;
+        const price = hasFare ? row[2]?.[0]?.[1] : 0;
+        if (typeof price !== "number" || !Number.isFinite(price) || price < 0 || !Number.isFinite(epochDay(row[0]))) {
+          partial = true;
+          continue;
+        }
+        const quote = calendarQuoteSchema.safeParse({
+          departureDate: request.mode === "fixed-duration" ? row[0] : request.departureDate,
+          returnDate: request.mode === "fixed-duration" ? isoDate(epochDay(row[0]) + request.nights) : row[0],
+          indicativeFareMinor: Math.round(price * scale),
+        });
+        if (!quote.success || !quoteWithin(request, quote.data)) partial = true;
+        else if (hasFare) quotes.push(quote.data);
+      }
+    }
+    return undefined;
+  };
+
+  const trimmed = body.trim();
+  const text = trimmed.startsWith(XSSI) ? trimmed.slice(XSSI.length).trimStart() : trimmed;
+  // Like the core chunk decoder, locate the JSON boundary independently of byte/character length.
+  const prefix = /\s*\d+[ \t]*\r?\n\s*/y;
+  const framed = /^\d+[ \t]*\r?\n/.test(text);
+  for (let i = 0; i < text.length; ) {
+    if (framed) {
+      prefix.lastIndex = i;
+      if (!prefix.exec(text)) {
+        partial = true;
+        break;
+      }
+      i = prefix.lastIndex;
+    }
+    try {
+      const end = jsonValueEnd(text, i);
+      const stop = accept(parseJson(text.slice(i, end)));
+      if (stop) return stop;
+      i = end;
+    } catch {
+      partial = true;
+      break;
+    }
+    if (!framed) {
+      if (text.slice(i).trim()) partial = true;
+      break;
+    }
+  }
+
+  if (quotes.length)
+    return normalizeCalendarResponse(request, { status: partial || failure ? "partial" : "complete", quotes });
+  if (failure) return failure;
+  return recognized && !partial ? { status: "empty" } : invalid;
+}

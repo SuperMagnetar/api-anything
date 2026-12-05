@@ -2,6 +2,8 @@ import { realpathSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { claim } from "../lock.js";
 import { openReadWrite } from "../sqlite.js";
+import { CalendarHistory } from "./calendar/storage.js";
+import { recordProviderCooldown } from "./limits.js";
 import {
   DEFAULT_FLIGHT_COOLDOWN_MS,
   type FlightSearchRequest,
@@ -75,6 +77,7 @@ export interface LatestFlightPrice {
 const activeProviderFiles = new Set<string>();
 
 export class FlightStore {
+  readonly calendar: CalendarHistory;
   readonly #db: DatabaseSync;
   readonly #file?: string;
   readonly #activeProviders = new Set<string>();
@@ -84,6 +87,7 @@ export class FlightStore {
     try {
       db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
       db.exec(schema);
+      this.calendar = new CalendarHistory(db);
       if (file !== ":memory:") this.#file = realpathSync(file);
     } catch (error) {
       db.close();
@@ -126,8 +130,13 @@ export class FlightStore {
   providerTiming(provider: string) {
     const id = providerIdSchema.parse(provider);
     const { lastCheckedAtMs } = this.#db
-      .prepare("SELECT MAX(checked_at_ms) AS lastCheckedAtMs FROM flight_runs WHERE provider = ?")
-      .get(id) as { lastCheckedAtMs: number | null };
+      .prepare(`
+        SELECT MAX(checked_at_ms) AS lastCheckedAtMs FROM (
+          SELECT checked_at_ms FROM flight_runs WHERE provider = ?
+          UNION ALL SELECT checked_at_ms FROM calendar_runs WHERE provider = ?
+        )
+      `)
+      .get(id, id) as { lastCheckedAtMs: number | null };
     const timing = this.#db.prepare("SELECT until_ms FROM flight_provider_cooldowns WHERE provider = ?").get(id) as
       | { until_ms: number }
       | undefined;
@@ -185,10 +194,7 @@ export class FlightStore {
       }
       if (captured.status === "rate-limited") {
         const wait = captured.retryAfterMs ?? wholeAmount.parse(timing.defaultCooldownMs ?? DEFAULT_FLIGHT_COOLDOWN_MS);
-        db.prepare(`
-          INSERT INTO flight_provider_cooldowns(provider, until_ms) VALUES (?, ?)
-          ON CONFLICT(provider) DO UPDATE SET until_ms = MAX(until_ms, excluded.until_ms)
-        `).run(id, flightCooldownUntil(checkedAtMs, wait));
+        recordProviderCooldown(db, id, checkedAtMs, wait);
       }
       db.exec("COMMIT");
       return { id: runId, checkedAtMs, elapsedMs, response: captured };

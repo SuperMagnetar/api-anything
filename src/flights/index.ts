@@ -1,3 +1,21 @@
+export {
+  type CalendarDealPlan,
+  type CalendarDealRun,
+  discoverCalendarDeals,
+  planCalendarSearches,
+} from "./calendar/discover.js";
+export {
+  CALENDAR_WINDOW_DAYS,
+  type CalendarProvider,
+  type CalendarQuote,
+  type CalendarRequest,
+  type CalendarResponse,
+  calendarRequestSchema,
+  calendarResponseSchema,
+  syntheticCalendarProvider,
+} from "./calendar/model.js";
+export { parseCalendarResponse } from "./calendar/parser.js";
+export type { CalendarObservation, CalendarPriceObservation } from "./calendar/storage.js";
 export { type FlightCostInput, flightCosts } from "./costs.js";
 export {
   type FlightOption,
