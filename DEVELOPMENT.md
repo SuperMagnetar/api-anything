@@ -85,15 +85,15 @@ in either mode, with the same operation, validation and interception. The native
 avoids the headless UA normalization used by API Anything's default browser launch. In
 attached mode the browser already exists and the runner does not choose its display mode.
 
-The Debian VM had `xauth` installed and no Xvfb or active display. With approval to install
-system packages, use:
+The Debian VM now has Xvfb and xauth. On a Debian VM without these packages, install them
+with approval:
 
 ```sh
 sudo apt-get update
 sudo apt-get install xvfb xauth
 ```
 
-Once `xvfb-run` is available, run the graphical fixtures before any live comparison.
+Run the graphical fixtures under `xvfb-run` before any live comparison.
 
 ```sh
 xvfb-run -a node --import tsx --test --test-name-pattern='a window sign-in counts only' test/e2e.test.ts
@@ -104,12 +104,14 @@ For a live comparison, launch the same guarded diagnostic runner under
 `xvfb-run -a env API_ANYTHING_BROWSER_TRACE=/GetShoppingResults node --import tsx` in both
 arms. Run each arm in a separate process. Load the local read-only `roundtrip-all` operation
 before switching to an empty, private `API_ANYTHING_HOME`, with a separate directory per arm.
-Check the original site's cooldown before each arm. Use the same Chromium binary, machine, proxy settings, and ICT–FCO economy
-round trip for three adults on April 12–22, 2027. Call `runOpTrigger` once with
+Check the original site's cooldown before each arm. Use the same Chromium binary, machine,
+and proxy settings. The test search is ICT–FCO in economy for three adults on April 12–22,
+2027. Call `runOpTrigger` once with
 `{ headless: true, nativeUserAgent: true }` and once with
 `{ headless: false, nativeUserAgent: true }`, eight or more seconds apart. Stop on any
-rate limit, sign-in or consent wall, or access challenge. Compare classifications, request counts, cancellation relative to
-navigation, and time to headers and a complete body. One pair is exploratory evidence.
+rate limit, sign-in or consent wall, or access challenge. Compare classifications, request
+counts, cancellation relative to navigation, and time to headers and a complete body.
+One pair is exploratory evidence.
 
 ### Lifecycle findings
 
@@ -125,9 +127,26 @@ previous body unreadable without an explicit failure event in that run. Both fix
 passed. A verified round-trip RPC with no collected response is transient and does not
 trigger template healing. A parsed empty result remains a successful response.
 
-The native-UA option matched direct Chromium on `about:blank`. All 132 focused offline
-regressions, lint, type checking, and compilation passed. Headed fixtures and the live
-headed comparison remain pending until a virtual display is available.
+The native-UA option matched direct Chromium on `about:blank`.
+
+### Xvfb comparison (2026-12-05)
+
+All 11 graphical regressions passed under Xvfb, including the attached-browser sign-in
+suite and the headed sign-in fixture. The live pair used separate fresh profiles and
+native Chromium UAs. Headless ran first, and the launch of the headed arm followed after
+an eight-second pause.
+
+| Mode | Time to RPC headers | End-to-end | Outcome |
+|---|---:|---:|---|
+| Headless | 3.40 s | 9.51 s | HTTP/3 200, complete 362-byte body with Google RPC `INTERNAL` code 13 |
+| Headed | 21.39 s | 25.49 s | HTTP/3 200, Chromium `ERR_ABORTED` at 21.60 s, body unavailable |
+
+Each arm sent one matching shopping request. Neither showed an access challenge, rate
+limit, or replacement request. The headed cancellation preceded teardown at 25.22 s, with
+no intervening main-frame navigation or reported QUIC protocol error. The same cancellation
+signature had already occurred in headless Chromium. This single sequential pair cannot
+attribute either failure to the display mode. No runtime change is justified by these
+results, and live reliability remains insufficient for automated monitoring.
 
 ## Remaining objectives
 
