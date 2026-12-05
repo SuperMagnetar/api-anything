@@ -1632,7 +1632,13 @@ For browser diagnostics, set `API_ANYTHING_BROWSER_TRACE=GetShoppingResults` to 
 whose URL or request body contains the supplied literal, or use `1` to trace all requests. The
 JSON lines on stderr contain elapsed milliseconds, local exchange IDs, lifecycle events, response
 status, body byte lengths, and fixed failure categories. URLs, request and response bodies, and
-headers are excluded.
+headers are excluded. CDP events use separate run-local IDs and add the negotiated protocol,
+encoded transfer length, and cancellation flag. The trace includes the CDP initiator category and
+numeric aliases for each page, frame, and document loader. Navigation and selected lifecycle events
+are logged for those pages, without URLs or script stacks. A literal filter matches CDP request
+URLs and Playwright URLs or request bodies; page lifecycle events remain visible for correlation.
+A script initiator identifies how the request started, which alone does not identify what called
+off the request.
 
 For HTML-only pages, `response.format:
 "html"` with a selector recipe `{ items: "<css>", fields: { name: "<css>[@attr]" } }` parsed

@@ -828,7 +828,8 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
           ? { tier, class: "auth", reason: `the trigger landed on a sign-in page (${run.loginWall})` }
           : (pageDown(run.capture) ??
             // steps the run's time cut short sent nothing: not the op's drift, and nothing to heal from
-            cutShort(op, run.capture) ?? {
+            cutShort(op, run.capture) ??
+            run.incomplete ?? {
               tier,
               class: "drift",
               reason: firedNothing(op, run.capture),

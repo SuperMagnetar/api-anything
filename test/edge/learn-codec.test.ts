@@ -13,7 +13,15 @@ process.env.API_ANYTHING_HOME = HOME;
 after(() => rmSync(HOME, { recursive: true, force: true }));
 
 import { getAt, setAt, walk } from "../../src/codec.js";
-import { addOperation, fillTrigger, judgeExchange, pageDown, runOpTrigger, triggerRefusal } from "../../src/heal.js";
+import {
+  addOperation,
+  fillTrigger,
+  incompleteBrowserRead,
+  judgeExchange,
+  pageDown,
+  runOpTrigger,
+  triggerRefusal,
+} from "../../src/heal.js";
 import { buildRequest } from "../../src/http.js";
 import { learnOperation, matches } from "../../src/learn.js";
 import { OperationSchema, type Request } from "../../src/spec.js";
@@ -86,6 +94,41 @@ test("an empty round-trip browser RPC is transient and HTTP 429 remains a rate l
     reason: "the browser RPC returned no body",
   });
   assert.equal(judgeExchange(operation, { ...call, response: { ...response, status: 429 } })?.class, "rate");
+});
+
+test("round-trip read failures distinguish cancellation, network failure, deadline, and valid empty data", () => {
+  const call = xhr({ url: "https://site.test/rpc?q=Porto" });
+  const { operation } = learn([call], [{ q: "Porto" }], {
+    id: call.id,
+    trigger: { url: "https://www.google.com/travel/flights/search?apiAnything=roundTrip" },
+  });
+  operation.response = { format: "json", extract: "results" };
+  const pending = { ...call, response: undefined };
+  const absent = (exchange: Exchange) => incompleteBrowserRead(operation, [exchange], { q: "Porto" }, "deadline");
+  assert.match(absent(pending)!.reason, /no response headers before the deadline/);
+  assert.equal(absent(pending)?.server, true);
+  assert.match(absent({ ...pending, responseStatus: 200 })!.reason, /body was unavailable/);
+  const throttled = absent({ ...pending, responseStatus: 429, responseRetryAfterMs: 30_000 });
+  assert.equal(throttled?.class, "rate");
+  assert.equal(throttled?.retryAfterMs, 30_000);
+  assert.match(absent({ ...pending, failure: "transport" })!.reason, /network failure/);
+  assert.equal(absent({ ...pending, aborted: true }), undefined);
+  assert.equal(incompleteBrowserRead(operation, [pending], { q: "Paris" }, "deadline"), undefined);
+  assert.match(
+    judgeExchange(operation, { ...call, failure: "cancelled", response: { ...call.response!, body: undefined } })!
+      .reason,
+    /Chromium cancelled/,
+  );
+  const partial = judgeExchange(operation, {
+    ...call,
+    failure: "transport",
+    response: { ...call.response!, body: '{"results":' },
+  });
+  assert.equal(partial?.class, "error");
+  assert.match(partial!.reason, /network failure/);
+  const empty = judgeExchange(operation, { ...call, response: { ...call.response!, body: '{"results":[]}' } });
+  assert.equal(empty?.class, "ok");
+  assert.deepEqual(empty?.data, []);
 });
 
 test("a throttled trigger document honors Retry-After even without a matching request", () => {

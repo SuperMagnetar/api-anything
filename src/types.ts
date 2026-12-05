@@ -24,6 +24,12 @@ export interface Exchange {
     /** the body is the part of an event stream read before a bound (stream.ts): why it stopped there */
     truncated?: string;
   };
+  /** Headers were observed even if body collection is still pending. */
+  responseStatus?: number;
+  /** Parsed from throttling headers before the body is collected. */
+  responseRetryAfterMs?: number;
+  /** Browser failure, distinct from a request intentionally stopped by the guard. */
+  failure?: "cancelled" | "transport";
   /** true when the request was intercepted and aborted before leaving the browser (write learning) */
   aborted?: boolean;
 }

@@ -77,6 +77,58 @@ Keep browser profiles, captures, exported response bodies, local site definition
 settings and private environment files out of commits. The existing `debug-flights.cjs` writes
 raw bodies and a screenshot outside the checkout. Use metadata tracing for routine diagnosis.
 
+## Headed browser comparison
+
+Chromium's own persistent context accepts `headless: false`. The guarded tier-3 runner
+`runOpTrigger(site, op, args, { headless, nativeUserAgent: true })` uses Chromium's own UA
+in either mode, with the same operation, validation and interception. The native option
+avoids the headless UA normalization used by API Anything's default browser launch. In
+attached mode the browser already exists and the runner does not choose its display mode.
+
+The Debian VM had `xauth` installed and no Xvfb or active display. With approval to install
+system packages, use:
+
+```sh
+sudo apt-get update
+sudo apt-get install xvfb xauth
+```
+
+Once `xvfb-run` is available, run the graphical fixtures before any live comparison.
+
+```sh
+xvfb-run -a node --import tsx --test --test-name-pattern='a window sign-in counts only' test/e2e.test.ts
+xvfb-run -a node --import tsx --test test/attach-window.test.ts
+```
+
+For a live comparison, launch the same guarded diagnostic runner under
+`xvfb-run -a env API_ANYTHING_BROWSER_TRACE=/GetShoppingResults node --import tsx` in both
+arms. Run each arm in a separate process. Load the local read-only `roundtrip-all` operation
+before switching to an empty, private `API_ANYTHING_HOME`, with a separate directory per arm.
+Check the original site's cooldown before each arm. Use the same Chromium binary, machine, proxy settings, and ICT–FCO economy
+round trip for three adults on April 12–22, 2027. Call `runOpTrigger` once with
+`{ headless: true, nativeUserAgent: true }` and once with
+`{ headless: false, nativeUserAgent: true }`, eight or more seconds apart. Stop on any
+rate limit, sign-in or consent wall, or access challenge. Compare classifications, request counts, cancellation relative to
+navigation, and time to headers and a complete body. One pair is exploratory evidence.
+
+### Lifecycle findings
+
+A controlled OKC pair returned one complete HTTP/3 shopping response in both guarded and
+ordinary headless navigation. A later guarded ICT attempt received HTTP 200 over HTTP/3
+at 20.26 s. CDP and Playwright reported cancellation at 20.47 s, before teardown at 24.07 s.
+No replacement or protocol error appeared. The trace does not establish what initiated
+that cancellation.
+
+The localhost AbortController fixture emitted `ERR_ABORTED` on the same loader, then
+completed a replacement. The navigation fixture committed a new loader and left the
+previous body unreadable without an explicit failure event in that run. Both fixtures
+passed. A verified round-trip RPC with no collected response is transient and does not
+trigger template healing. A parsed empty result remains a successful response.
+
+The native-UA option matched direct Chromium on `about:blank`. All 132 focused offline
+regressions, lint, type checking, and compilation passed. Headed fixtures and the live
+headed comparison remain pending until a virtual display is available.
+
 ## Remaining objectives
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.

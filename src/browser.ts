@@ -11,6 +11,7 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import type {
   Browser,
   BrowserContext,
+  CDPSession,
   Cookie,
   chromium,
   Dialog,
@@ -30,7 +31,7 @@ import {
   lockRefused,
   ownProfileRefused,
 } from "./attach.js";
-import { botWall } from "./classify.js";
+import { botWall, retryAfter } from "./classify.js";
 import { MAX_BODY_BYTES } from "./http.js";
 import { claim, lockPath } from "./lock.js";
 import { browserProxy, proxied } from "./proxy.js";
@@ -286,12 +287,15 @@ export async function headlessUserAgent(): Promise<string> {
 export function openBrowser({
   profileDir,
   headless = true,
+  nativeUserAgent = false,
 }: {
   profileDir: string;
   headless?: boolean;
+  nativeUserAgent?: boolean;
 }): Promise<BrowserContext> {
   const cdp = attachSetting();
-  const key = cdp ? `attached ${cdp}` : `${headless ? "headless" : "headed"} ${profileDir}`;
+  const mode = headless ? (nativeUserAgent ? "headless-native" : "headless") : "headed";
+  const key = cdp ? `attached ${cdp}` : `${mode} ${profileDir}`;
   if (current && current.key === key) {
     if (users === 0) scheduleIdleClose();
     return current.ctx;
@@ -315,12 +319,12 @@ export function openBrowser({
   }
   const ctx = (async () => {
     if (prev) await prev.close();
-    if (headless) headlessUA ??= await headlessUserAgent();
+    if (headless && !nativeUserAgent) headlessUA ??= await headlessUserAgent();
     const proxy = browserProxy();
     const c = await launch(profileDir, {
       executablePath: browserChoice()?.bin,
       headless,
-      userAgent: headless ? headlessUA : undefined,
+      userAgent: headless && !nativeUserAgent ? headlessUA : undefined,
       viewport: headless ? undefined : null,
       // A service worker's fetches bypass routing (so write interception) and hide requests from capture.
       serviceWorkers: "block",
@@ -922,7 +926,50 @@ export function keepPiece(s: Streaming, buf: Buffer): Buffer {
  * never reads an EventSource's. Each stream's pieces are kept up to `MAX_BODY_BYTES`; the page itself
  * is not touched and gets every byte as before.
  */
-async function streamTap(ctx: BrowserContext, page: Page) {
+type TraceFields = Record<string, string | number | boolean>;
+type NetworkTrace = {
+  start: (url: string) => number | undefined;
+  emit: (event: string, fields: TraceFields) => void;
+};
+
+function traceFrames(cdp: CDPSession, trace: NetworkTrace) {
+  const frames = new Map<string, number>();
+  const loaders = new Map<string, number>();
+  const alias = (ids: Map<string, number>, id: string | undefined) => {
+    if (!id) return 0;
+    const n = ids.get(id) ?? ids.size + 1;
+    ids.set(id, n);
+    return n;
+  };
+  const document = (frame?: string, loader?: string) => ({
+    frame: alias(frames, frame),
+    loader: alias(loaders, loader),
+  });
+  cdp.on("Page.frameRequestedNavigation", (e) =>
+    trace.emit("cdp-navigation-requested", {
+      ...document(e.frameId),
+      reason:
+        /^(?:scriptInitiated|anchorClick|reload|metaTagRefresh|httpHeaderRefresh|formSubmissionGet|formSubmissionPost)$/.test(
+          e.reason,
+        )
+          ? e.reason
+          : "other",
+    }),
+  );
+  cdp.on("Page.frameStartedLoading", (e) => trace.emit("cdp-frame-start", document(e.frameId)));
+  cdp.on("Page.frameNavigated", ({ frame }) =>
+    trace.emit("cdp-document", { ...document(frame.id, frame.loaderId), main: !frame.parentId }),
+  );
+  cdp.on("Page.navigatedWithinDocument", (e) => trace.emit("cdp-same-document", document(e.frameId)));
+  cdp.on("Page.frameDetached", (e) => trace.emit("cdp-frame-detached", document(e.frameId)));
+  cdp.on("Page.lifecycleEvent", (e) => {
+    if (!/^(?:init|DOMContentLoaded|load|networkAlmostIdle|networkIdle)$/.test(e.name)) return;
+    trace.emit("cdp-lifecycle", { ...document(e.frameId, e.loaderId), milestone: e.name });
+  });
+  return document;
+}
+
+async function streamTap(ctx: BrowserContext, page: Page, trace?: NetworkTrace) {
   const cdp = await ctx.newCDPSession(page);
   const methods = new Map<string, string>();
   const streams = new Map<string, Streaming>();
@@ -933,8 +980,31 @@ async function streamTap(ctx: BrowserContext, page: Page) {
     const kept = keepPiece(s, Buffer.from(data, "base64"));
     if (kept.byteLength && carriesField(decoders.get(id)!.decode(kept, { stream: true }))) s.last = Date.now();
   };
-  cdp.on("Network.requestWillBeSent", (e) => void methods.set(e.requestId, e.request.method));
+  const traced = new Map<string, number>();
+  const frame = trace && traceFrames(cdp, trace);
+  cdp.on("Network.requestWillBeSent", (e) => {
+    methods.set(e.requestId, e.request.method);
+    const id = traced.get(e.requestId) ?? trace?.start(e.request.url);
+    if (id === undefined) return;
+    traced.set(e.requestId, id);
+    const initiator = e.initiator.type;
+    trace?.emit("cdp-request", {
+      cdpId: id,
+      ...frame?.(e.frameId, e.loaderId),
+      initiator: /^(?:parser|script|preload|SignedExchange|preflight)$/.test(initiator) ? initiator : "other",
+      redirect: !!e.redirectResponse,
+    });
+  });
   cdp.on("Network.responseReceived", (e) => {
+    const id = traced.get(e.requestId);
+    if (id !== undefined) {
+      const protocol = e.response.protocol;
+      trace?.emit("cdp-response", {
+        cdpId: id,
+        status: e.response.status,
+        protocol: /^(?:http\/1\.[01]|h2|h3(?:-[0-9]+)?|quic)$/.test(protocol ?? "") ? protocol! : "other",
+      });
+    }
     const method = methods.get(e.requestId) ?? "GET";
     if (!isEventStream(e.response.mimeType) && !isEventStream(e.response.headers["content-type"])) return;
     const s: Streaming = {
@@ -967,9 +1037,29 @@ async function streamTap(ctx: BrowserContext, page: Page) {
     const s = streams.get(requestId);
     if (s) s.ended = true;
   };
-  cdp.on("Network.loadingFinished", done);
-  cdp.on("Network.loadingFailed", done);
+  cdp.on("Network.loadingFinished", (e) => {
+    done(e);
+    const id = traced.get(e.requestId);
+    if (id === undefined) return;
+    traced.delete(e.requestId);
+    trace?.emit("cdp-finished", { cdpId: id, wireBytes: e.encodedDataLength });
+  });
+  cdp.on("Network.loadingFailed", (e) => {
+    done(e);
+    const id = traced.get(e.requestId);
+    if (id === undefined) return;
+    traced.delete(e.requestId);
+    trace?.emit("cdp-failed", { cdpId: id, canceled: !!e.canceled, reason: browserFailure(e.errorText) });
+  });
   await cdp.send("Network.enable");
+  if (trace) {
+    const enable = async () => {
+      await cdp.send("Page.enable");
+      await cdp.send("Page.setLifecycleEventsEnabled", { enabled: true });
+      return true;
+    };
+    if (!(await within(enable(), false, 1000))) trace.emit("cdp-page-trace-unavailable", {});
+  }
   return {
     /** the stream answering this request, once the session has seen its response (up to a second later) */
     async find(method: string, url: string): Promise<Streaming | undefined> {
@@ -1042,6 +1132,8 @@ export interface TriggerOptions {
   /** open this page first, then reach `url` by an in-app navigation so SPAs fire their XHRs */
   softFrom?: string;
   headless?: boolean;
+  /** Use Chromium's own user agent in either mode for a browser comparison. */
+  nativeUserAgent?: boolean;
   profileDir: string;
   /**
    * requests it matches are aborted before leaving the browser (in any tab the run opens) and
@@ -1198,7 +1290,7 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
   const started = Date.now();
   const deadline = started + timeout;
   const traceFilter = process.env.API_ANYTHING_BROWSER_TRACE;
-  const trace = (event: string, fields: Record<string, string | number | boolean> = {}, ex?: Exchange) => {
+  const trace = (event: string, fields: TraceFields = {}, ex?: Exchange) => {
     if (!traceFilter) return;
     if (ex && traceFilter !== "1" && !ex.request.url.includes(traceFilter) && !ex.request.body?.includes(traceFilter))
       return;
@@ -1206,6 +1298,8 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
       `${JSON.stringify({ browserTrace: event, ms: Date.now() - started, id: ex?.id, ...fields })}\n`,
     );
   };
+  let nextCdpId = 0;
+  let nextTracePage = 0;
   const using = hold();
   let uncarry = () => {};
   const release = () => {
@@ -1317,11 +1411,18 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
   /** each page of the run's stream tap, once attached (undefined when that failed) */
   const streamTaps = new Map<Page, Promise<StreamTap | undefined>>();
   const watchStreams = (p: Page) => {
-    if (!streamTaps.has(p))
-      streamTaps.set(
-        p,
-        streamTap(ctx, p).catch(() => undefined),
-      );
+    if (streamTaps.has(p)) return;
+    const tracePage = ++nextTracePage;
+    const networkTrace: NetworkTrace | undefined = traceFilter
+      ? {
+          start: (url) => (traceFilter === "1" || url.includes(traceFilter) ? ++nextCdpId : undefined),
+          emit: (event, fields) => trace(event, { page: tracePage, ...fields }),
+        }
+      : undefined;
+    streamTaps.set(
+      p,
+      streamTap(ctx, p, networkTrace).catch(() => undefined),
+    );
   };
   // This run's pages: its own and any popup they open. The context is shared with concurrent runs.
   const own = new Set<Page>([page]);
@@ -1442,7 +1543,9 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
     const failure = req.failure();
     if (failure) {
       awaitingAnswer.delete(req);
-      trace("requestfailed", { reason: browserFailure(failure.errorText) }, ex);
+      const reason = browserFailure(failure.errorText);
+      if (!ex.aborted) ex.failure = reason === "ERR_ABORTED" ? "cancelled" : "transport";
+      trace("requestfailed", { reason }, ex);
     } else trace("requestfinished", {}, ex);
   };
   /** event streams being read, each to its own bound (stream.ts), and how to stop each one sooner */
@@ -1466,6 +1569,8 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
   const onResponse = (res: Response) => {
     if (!mine(res.request())) return;
     const ex = record(res.request());
+    ex.responseStatus = res.status();
+    if (ex.responseStatus === 429) ex.responseRetryAfterMs = retryAfter(res.headers()).ms;
     // a stream is not "still loading": it is read on its own, to its bound
     const streamed = isEventStream(res.headers()["content-type"]);
     trace("response", { status: res.status(), streamed }, ex);

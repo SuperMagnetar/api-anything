@@ -295,6 +295,34 @@ export async function startFixture(): Promise<Fixture> {
     if (p === "/late-rpc")
       return html(200, `<script>fetch('/api/late-rpc'); setTimeout(() => fetch('/api/late-rpc?ready'), 1500)</script>`);
     if (p === "/api/late-rpc") return json(res, u.searchParams.has("ready") ? 200 : 500, {});
+    if (p === "/replace-rpc")
+      return html(
+        200,
+        `<script>
+        const controller = new AbortController();
+        fetch('/api/replace-rpc?q=Porto&phase=initial', { signal: controller.signal }).then(() => {
+          controller.abort();
+          return fetch('/api/replace-rpc?q=Porto&phase=final');
+        });
+      </script>`,
+      );
+    if (p === "/navigate-rpc")
+      return html(
+        200,
+        `<script>
+        fetch('/api/replace-rpc?q=Porto&phase=initial').then(() => location.assign('/replacement-document'));
+      </script>`,
+      );
+    if (p === "/replacement-document")
+      return html(200, `<script>fetch('/api/replace-rpc?q=Porto&phase=final')</script>`);
+    if (p === "/api/replace-rpc") {
+      if (u.searchParams.get("phase") === "final") return json(res, 200, { results: ["final"] });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write("{");
+      const timer = setTimeout(() => res.end("}"), 5000);
+      res.once("close", () => clearTimeout(timer));
+      return;
+    }
     if (p === "/slow-rpc") return html(200, `<script>fetch('/api/slow-rpc')</script>`);
     if (p === "/api/slow-rpc") {
       const timer = setTimeout(() => json(res, 200, { received: true }), 9500);

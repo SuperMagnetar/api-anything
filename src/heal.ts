@@ -557,6 +557,8 @@ export interface TriggerRun {
   capture: CaptureResult;
   /** the request matching op.match that answers this run (see pickHit) */
   matched?: Exchange;
+  /** An argument-matching read left the browser without a collected response. */
+  incomplete?: Attempt;
   /** the session values this run captured (its cookies are `capture.cookies`), saved or not */
   values?: Record<string, string>;
   /** why the session this run captured, which differs from the stored one, could not be saved */
@@ -636,6 +638,45 @@ function pickHit(op: Operation, hits: Exchange[], args: Args): Exchange | undefi
   return answered.reduce<Exchange | undefined>((best, e) => (!best || score(e) >= score(best) ? e : best), undefined);
 }
 
+/** A matching request which left the browser without response headers is not template drift. */
+export function incompleteBrowserRead(
+  op: Operation,
+  hits: Exchange[],
+  args: Args,
+  ended?: NonNullable<CaptureResult["wait"]>["ended"],
+): Attempt | undefined {
+  if (!op.readOnly || !isRoundTripTrigger(op.trigger.url)) return undefined;
+  const sent = hits.findLast((e) => !e.aborted && !e.response && carriesArgs(op, e, args));
+  if (!sent) return undefined;
+  return incompleteRpc(sent, ended === "deadline");
+}
+
+function incompleteRpc(e: Exchange, expired = false): Attempt {
+  const status = e.response?.status ?? e.responseStatus;
+  if (status === 429)
+    return {
+      tier: 3,
+      status,
+      class: "rate",
+      reason: "the browser RPC answered HTTP 429",
+      retryAfterMs: e.responseRetryAfterMs,
+    };
+  if (status === 451) return { tier: 3, status, class: "blocked", reason: "the browser RPC answered HTTP 451" };
+  const reason =
+    e.failure === "cancelled"
+      ? "Chromium cancelled the browser RPC"
+      : e.failure === "transport"
+        ? "the browser RPC had a network failure"
+        : e.response
+          ? "the browser RPC returned no body"
+          : e.responseStatus !== undefined
+            ? "the browser RPC body was unavailable"
+            : expired
+              ? "the browser RPC received no response headers before the deadline"
+              : "the browser RPC received no response headers";
+  return { tier: 3, status, class: "error", server: true, reason };
+}
+
 /** The final page of a run, when it is a sign-in page the trigger was redirected to. */
 export function loginWall(capture: CaptureResult, triggerUrl: string): string | undefined {
   let f: URL;
@@ -681,7 +722,7 @@ export async function runOpTrigger(
   site: string,
   op: Operation,
   args: Args,
-  o: { intercept?: boolean } = {},
+  o: { intercept?: boolean; headless?: boolean; nativeUserAgent?: boolean } = {},
 ): Promise<TriggerRun> {
   const refused = triggerRefusal(op.trigger, args);
   if (refused) throw new Error(`not opening ${op.name}'s page: ${refused}`);
@@ -714,6 +755,8 @@ export async function runOpTrigger(
   const capture = await runTrigger({
     ...t,
     profileDir: profileDir(),
+    headless: o.headless,
+    nativeUserAgent: o.nativeUserAgent,
     intercept,
     match: isHit,
     ...(op.readOnly && isRoundTripTrigger(op.trigger.url) ? { ready } : {}),
@@ -724,6 +767,7 @@ export async function runOpTrigger(
   // a real write's answer is a request that left: a repeat that was stopped answers nothing
   const sent = o.intercept || op.readOnly ? hits : hits.filter((e) => !e.aborted);
   const matched = pickHit(op, sent, args);
+  const incomplete = matched ? undefined : incompleteBrowserRead(op, sent, args, capture.wait?.ended);
   // Session values (a site-wide API key, a guest token) don't depend on the args: refresh them from
   // the op's own request even when the page asked for other args, whose answer is never returned.
   const source = matched ?? hits.find((e) => e.response && e.response.status < 400);
@@ -749,6 +793,7 @@ export async function runOpTrigger(
   return {
     capture,
     matched,
+    ...(incomplete ? { incomplete } : {}),
     values,
     ...(unsaved ? { unsaved } : {}),
     ...(wall ? { loginWall: wall } : {}),
@@ -871,16 +916,16 @@ export function judgeExchange(op: Operation, e: Exchange): Attempt | undefined {
     url: e.request.url,
     truncated: r.truncated,
   });
-  // An empty RPC response cannot establish that the request or response recipe moved.
+  // An interrupted or empty RPC cannot establish that the request or response recipe moved.
   if (
     result.class === "drift" &&
     op.readOnly &&
     isRoundTripTrigger(op.trigger.url) &&
     r.status >= 200 &&
     r.status < 300 &&
-    !r.body?.trim()
+    (e.failure || !r.body?.trim())
   ) {
-    return { tier: 3, status: r.status, class: "error", server: true, reason: "the browser RPC returned no body" };
+    return incompleteRpc(e);
   }
   return { tier: 3, status: r.status, ...result };
 }
@@ -2264,7 +2309,7 @@ export async function healOperation(
   }
   let seen: Attempt | undefined;
   try {
-    seen = run.matched && judgeExchange(op, run.matched);
+    seen = run.matched ? judgeExchange(op, run.matched) : (pageDown(run.capture) ?? run.incomplete);
   } catch (e) {
     if (!(e instanceof DeadlineExceeded)) throw e;
     // the site's own answer takes too long to read: nothing to learn from, and nothing to retry

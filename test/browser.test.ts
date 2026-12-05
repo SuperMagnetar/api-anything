@@ -231,6 +231,30 @@ describe("browser", { skip: !browserAvailable() && "no Chromium browser installe
     );
   });
 
+  for (const [reason, path] of [
+    ["script abort", "/replace-rpc"],
+    ["document navigation", "/navigate-rpc"],
+  ] as const) {
+    test(`a replacement can answer after ${reason} interrupts an RPC after headers`, async () => {
+      const match = (e: Exchange) => new URL(e.request.url).pathname === "/api/replace-rpc";
+      const run = await runTrigger({
+        url: `${fx.url}${path}`,
+        profileDir,
+        match,
+        ready: (e) => e.response?.body === '{"results":["final"]}',
+        timeoutMs: 8000,
+      });
+      const [initial, final] = run.exchanges.filter(match);
+      assert.equal(initial?.responseStatus, 200);
+      if (reason === "script abort") assert.equal(initial?.failure, "cancelled");
+      assert.equal(initial?.response?.body, undefined);
+      assert.equal(initial?.aborted, undefined);
+      assert.equal(final?.response?.body, '{"results":["final"]}');
+      assert.equal(run.wait?.ended, "answered");
+      assert.equal(new URL(run.finalUrl).pathname, reason === "document navigation" ? "/replacement-document" : path);
+    });
+  }
+
   test("a matching request awaiting headers keeps the page open past generic network quiet", async () => {
     const match = (e: Exchange) => new URL(e.request.url).pathname === "/api/slow-rpc";
     const r = await runTrigger({
