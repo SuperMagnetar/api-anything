@@ -178,6 +178,32 @@ Both pairs favor HTTP/2 in this sample. Previous HTTP/3 searches also completed,
 small comparison cannot attribute the cancellations to QUIC or packet loss. Keep the flag
 diagnostic and leave the service transport defaults in place.
 
+## Broader HTTP/2 validation (2026-12-05)
+
+The planned experiment was two passes through SWO, OKC, TUL, ICT, and DFW, reversing the
+order for the second pass. It used `roundtrip-all`, separate fresh Chromium profiles with
+QUIC disabled, and 12 seconds between searches. All searches used FCO, April 12–22, 2027,
+three adults in economy. A trigger-document HTTP 429 on the fourth attempt stopped the
+experiment, and the normal three-minute cooldown was recorded. DFW and the reverse pass
+were left unattempted.
+
+| Pass 1 origin | RPC protocol | Total | Body bytes | Result |
+|---|---|---:|---:|---|
+| SWO | Unverified | 30.53 s | — | No RPC headers at the browser deadline |
+| OKC | HTTP/2 | 5.15 s | 78,251 | 9 options (3 top, 6 other), $2,117 minimum group quote |
+| TUL | HTTP/2 | 9.46 s | — | RPC HTTP 200 followed by Chromium `ERR_ABORTED` |
+| ICT | Unverified | 22.57 s | — | Trigger document HTTP 429, no shopping RPC observed |
+
+CDP verified HTTP/2 on the OKC and TUL shopping RPCs. OKC reported 12,500 encoded transfer bytes.
+TUL's cancellation after HTTP 200 shows that this failure mode can occur over HTTP/2. The
+two attempts without shopping response headers do not establish the RPC protocol.
+
+The partial pass produced one success in four attempts, compared with one in five and two
+in five in the earlier five-airport runs, and two in two HTTP/2 successes in the initial paired
+comparison. The runs differ in order, time, and coverage. The interrupted sample did not
+show a substantial improvement, so the QUIC flag remains an internal diagnostic option.
+No transport environment variable or production REST rollout was added.
+
 ## Remaining objectives
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.
