@@ -12,6 +12,9 @@ const currency = z
   .regex(/^[A-Z]{3}$/);
 const day = z.iso.date();
 export const wholeAmount = z.number().int().nonnegative();
+export const DEFAULT_FLIGHT_COOLDOWN_MS = 180_000;
+export const flightCooldownUntil = (checkedAtMs: number, waitMs: number): number =>
+  Math.min(Number.MAX_SAFE_INTEGER, checkedAtMs + waitMs);
 
 export const flightRequestSchema = z
   .object({

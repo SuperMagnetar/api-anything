@@ -1,8 +1,12 @@
+import { realpathSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
+import { claim } from "../lock.js";
 import { openReadWrite } from "../sqlite.js";
 import {
+  DEFAULT_FLIGHT_COOLDOWN_MS,
   type FlightSearchRequest,
   type FlightSearchResponse,
+  flightCooldownUntil,
   flightRequestSchema,
   flightResponseSchema,
   providerIdSchema,
@@ -26,6 +30,12 @@ const schema = `
   );
   CREATE INDEX IF NOT EXISTS flight_runs_history
     ON flight_runs(search_id, provider, checked_at_ms DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS flight_runs_provider
+    ON flight_runs(provider, status, checked_at_ms DESC);
+  CREATE TABLE IF NOT EXISTS flight_provider_cooldowns (
+    provider TEXT PRIMARY KEY,
+    until_ms INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS flight_options (
     run_id INTEGER NOT NULL REFERENCES flight_runs(id),
     position INTEGER NOT NULL,
@@ -62,14 +72,19 @@ export interface LatestFlightPrice {
   };
 }
 
+const activeProviderFiles = new Set<string>();
+
 export class FlightStore {
   readonly #db: DatabaseSync;
+  readonly #file?: string;
+  readonly #activeProviders = new Set<string>();
 
   constructor(file: string) {
     const db = openReadWrite(file);
     try {
       db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
       db.exec(schema);
+      if (file !== ":memory:") this.#file = realpathSync(file);
     } catch (error) {
       db.close();
       throw error;
@@ -81,11 +96,61 @@ export class FlightStore {
     this.#db.close();
   }
 
+  /** Serialize orchestrated runs for this provider and database, without holding a storage write lock. */
+  async claimProvider(provider: string): Promise<(() => void) | undefined> {
+    const id = providerIdSchema.parse(provider);
+    const key = this.#file === undefined ? id : `${this.#file}.flights-${id}`;
+    const active = this.#file === undefined ? this.#activeProviders : activeProviderFiles;
+    if (active.has(key)) return undefined;
+    active.add(key);
+    let release: (() => void) | undefined;
+    try {
+      release = this.#file === undefined ? () => {} : await claim(key, 0);
+      if (!release) return undefined;
+      const unlock = release;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          unlock();
+        } finally {
+          active.delete(key);
+        }
+      };
+    } finally {
+      if (!release) active.delete(key);
+    }
+  }
+
+  providerTiming(provider: string) {
+    const id = providerIdSchema.parse(provider);
+    const { lastCheckedAtMs } = this.#db
+      .prepare("SELECT MAX(checked_at_ms) AS lastCheckedAtMs FROM flight_runs WHERE provider = ?")
+      .get(id) as { lastCheckedAtMs: number | null };
+    const timing = this.#db.prepare("SELECT until_ms FROM flight_provider_cooldowns WHERE provider = ?").get(id) as
+      | { until_ms: number }
+      | undefined;
+    // Observations written before the cooldown table was added still count.
+    const historical = this.#db
+      .prepare(`
+      SELECT checked_at_ms, retry_after_ms FROM flight_runs
+      WHERE provider = ? AND status = 'rate-limited' ORDER BY checked_at_ms DESC, id DESC LIMIT 1
+    `)
+      .get(id) as { checked_at_ms: number; retry_after_ms: number | null } | undefined;
+    const cooldownUntilMs =
+      timing?.until_ms ??
+      (historical
+        ? flightCooldownUntil(historical.checked_at_ms, historical.retry_after_ms ?? DEFAULT_FLIGHT_COOLDOWN_MS)
+        : null);
+    return { lastCheckedAtMs, cooldownUntilMs };
+  }
+
   record(
     provider: string,
     request: FlightSearchRequest,
     response: FlightSearchResponse,
-    timing: { checkedAtMs: number; elapsedMs: number },
+    timing: { checkedAtMs: number; elapsedMs: number; defaultCooldownMs?: number },
   ): FlightObservation {
     const key = JSON.stringify(flightRequestSchema.parse(request));
     const id = providerIdSchema.parse(provider);
@@ -117,6 +182,13 @@ export class FlightStore {
         );
         for (const [position, option] of captured.options.entries())
           insert.run(runId, position, option.groupFareMinor, JSON.stringify(option));
+      }
+      if (captured.status === "rate-limited") {
+        const wait = captured.retryAfterMs ?? wholeAmount.parse(timing.defaultCooldownMs ?? DEFAULT_FLIGHT_COOLDOWN_MS);
+        db.prepare(`
+          INSERT INTO flight_provider_cooldowns(provider, until_ms) VALUES (?, ?)
+          ON CONFLICT(provider) DO UPDATE SET until_ms = MAX(until_ms, excluded.until_ms)
+        `).run(id, flightCooldownUntil(checkedAtMs, wait));
       }
       db.exec("COMMIT");
       return { id: runId, checkedAtMs, elapsedMs, response: captured };

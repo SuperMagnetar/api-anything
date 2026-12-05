@@ -8,5 +8,13 @@ export {
   flightResponseSchema,
 } from "./model.js";
 export { observeFlightSearch } from "./monitor.js";
+export {
+  type FlightPriceComparison,
+  type FlightSearchPlan,
+  type FlightSearchRun,
+  planFlightSearches,
+  type RankedFlight,
+  runFlightSearchPlan,
+} from "./orchestrate.js";
 export { googleFlightsProvider, syntheticFlightProvider } from "./providers.js";
 export { type FlightObservation, FlightStore, type LatestFlightPrice } from "./storage.js";

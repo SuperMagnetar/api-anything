@@ -1,4 +1,5 @@
 import {
+  DEFAULT_FLIGHT_COOLDOWN_MS,
   type FlightProvider,
   type FlightSearchRequest,
   type FlightSearchResponse,
@@ -14,6 +15,7 @@ export async function observeFlightSearch(
   provider: FlightProvider,
   input: FlightSearchRequest,
   signal?: AbortSignal,
+  defaultCooldownMs = DEFAULT_FLIGHT_COOLDOWN_MS,
 ): Promise<FlightObservation> {
   const request = flightRequestSchema.parse(input);
   const providerId = providerIdSchema.parse(provider.id);
@@ -35,5 +37,6 @@ export async function observeFlightSearch(
   return store.record(providerId, request, response, {
     checkedAtMs: Date.now(),
     elapsedMs: Math.round(performance.now() - started),
+    defaultCooldownMs,
   });
 }

@@ -277,6 +277,44 @@ Run `node --import tsx --test test/flights.test.ts` to check the monitoring laye
 tests use synthetic providers and stub the Google operation. The library performs no
 search on import or construction. Scheduled monitoring remains deferred.
 
+### Search orchestration
+
+`planFlightSearches(plan)` expands one normalized round-trip plan lazily. It accepts
+multiple departure and destination airports, inclusive departure and return date
+ranges, minimum and maximum nights, and a group passenger count. It eliminates repeated
+airport codes and same-airport routes. Conflicting cost inputs for the same airport
+are rejected. Expansion follows airport input order and ascending dates.
+
+`runFlightSearchPlan(store, provider, plan, signal?)` runs the plan sequentially against
+one provider. Its `maxSearches` limits attempted requests, including failures. Its
+`minIntervalMs` measures the gap from the prior observation's completion, including
+across plans sharing the same database. A rate limit stops the plan immediately and
+persists a provider-specific cooldown. The provider's retry duration takes precedence
+over `defaultCooldownMs` (three minutes when omitted). A competing plan against the same
+provider and database reports `busy`. The database lock is released when the run ends
+or its process exits. The lower-level `observeFlightSearch` remains available for single
+explicit observations.
+
+Current options are ranked by group airfare plus fuel and parking. Each departure
+airport supplies round-trip driving miles, miles per gallon, fuel price per gallon,
+and a daily parking rate. Parking is estimated as one day for each calendar date from
+departure through return. The planner compares each search's minimum group airfare with
+the last priced observation for that exact request and provider. A positive drop meets
+the configured criteria only when it meets both `priceDropMinor` and `priceDropPercent`
+if both are set. With neither set, any positive drop is reported. Stale quotes remain
+in history and are excluded from current rankings.
+
+Run the synthetic CLI demo after compiling. With a database path, the second command
+shows the simulated sale against the first run's observations. Use a private path for
+databases that will hold real itineraries.
+
+```sh
+npm run build
+node examples/flight-search.mjs /tmp/synthetic-flight-demo.sqlite
+node examples/flight-search.mjs /tmp/synthetic-flight-demo.sqlite --sale
+node --import tsx --test test/flight-orchestration.test.ts test/flights.test.ts
+```
+
 ## Remaining objectives
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.
