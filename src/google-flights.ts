@@ -14,20 +14,13 @@ function varint(value: number | bigint): Buffer {
 }
 
 function integer(field: number, value: number): Buffer {
-  return Buffer.concat([
-    varint(field * 8),
-    varint(value),
-  ]);
+  return Buffer.concat([varint(field * 8), varint(value)]);
 }
 
 function message(field: number, value: string | Buffer): Buffer {
   const data = Buffer.from(value);
 
-  return Buffer.concat([
-    varint(field * 8 + 2),
-    varint(data.length),
-    data,
-  ]);
+  return Buffer.concat([varint(field * 8 + 2), varint(data.length), data]);
 }
 
 function airport(code: string): Buffer {
@@ -37,10 +30,7 @@ function airport(code: string): Buffer {
     throw new Error(`Invalid airport code: ${code}`);
   }
 
-  return Buffer.concat([
-    integer(1, 1),
-    message(2, normalized),
-  ]);
+  return Buffer.concat([integer(1, 1), message(2, normalized)]);
 }
 
 function validateDate(date: string): void {
@@ -50,10 +40,7 @@ function validateDate(date: string): void {
 
   const parsed = new Date(`${date}T00:00:00Z`);
 
-  if (
-    !Number.isFinite(parsed.getTime()) ||
-    parsed.toISOString().slice(0, 10) !== date
-  ) {
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
     throw new Error(`Invalid calendar date: ${date}`);
   }
 }
@@ -78,20 +65,17 @@ function encodeLeg(leg: FlightLeg): Buffer {
     throw new Error("Each leg requires airports");
   }
 
-  return message(3, Buffer.concat([
-    message(2, leg.date),
-    ...leg.origins.map(code =>
-      message(13, airport(code))
-    ),
-    ...leg.destinations.map(code =>
-      message(14, airport(code))
-    ),
-  ]));
+  return message(
+    3,
+    Buffer.concat([
+      message(2, leg.date),
+      ...leg.origins.map((code) => message(13, airport(code))),
+      ...leg.destinations.map((code) => message(14, airport(code))),
+    ]),
+  );
 }
 
-export function googleFlightsUrl(
-  search: FlightSearch
-): string {
+export function googleFlightsUrl(search: FlightSearch): string {
   const { legs, adults, tripType } = search;
   const cabin = search.cabin ?? 1;
 
@@ -129,27 +113,17 @@ export function googleFlightsUrl(
 
     ...legs.map(encodeLeg),
 
-    ...Array.from(
-      { length: adults },
-      () => integer(8, 1)
-    ),
+    ...Array.from({ length: adults }, () => integer(8, 1)),
 
     integer(9, cabin),
     integer(14, 1),
 
-    message(16, Buffer.from(
-      "08ffffffffffffffffff01",
-      "hex"
-    )),
+    message(16, Buffer.from("08ffffffffffffffffff01", "hex")),
 
     integer(19, trip),
   ]);
 
-  return (
-    "https://www.google.com/travel/flights/search" +
-    "?tfs=" + data.toString("base64url") +
-    "&hl=en-US&gl=US&curr=USD"
-  );
+  return `https://www.google.com/travel/flights/search?tfs=${data.toString("base64url")}&hl=en-US&gl=US&curr=USD`;
 }
 
 export function roundTripUrl(
@@ -157,7 +131,7 @@ export function roundTripUrl(
   destination: string,
   departureDate: string,
   returnDate: string,
-  adults: number = 1
+  adults: number = 1,
 ): string {
   return googleFlightsUrl({
     tripType: "roundTrip",

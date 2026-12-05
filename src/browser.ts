@@ -1056,6 +1056,8 @@ export interface TriggerOptions {
    * short settle instead of waiting for the whole page to go quiet
    */
   match?: (e: Exchange) => boolean;
+  /** When a matching response is sufficient to end the wait. */
+  ready?: (e: Exchange) => boolean;
   /**
    * whether to accept a confirm() a page of the run shows once its steps run (`step`: the step
    * running, -1 before the first). Without it, and before the steps or after the run, a confirm is
@@ -1169,6 +1171,18 @@ function requestBody(req: Request): string | undefined {
   return req.postData() ?? undefined;
 }
 
+const TRACE_NETWORK_ERRORS =
+  /\bnet::(ERR_(?:ABORTED|FAILED|BLOCKED_BY_CLIENT|BLOCKED_BY_RESPONSE|CONNECTION_CLOSED|CONNECTION_REFUSED|CONNECTION_RESET|CONTENT_LENGTH_MISMATCH|HTTP2_PROTOCOL_ERROR|INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|NETWORK_CHANGED|QUIC_PROTOCOL_ERROR|TIMED_OUT))\b/;
+
+function browserFailure(message: string): string {
+  const network = TRACE_NETWORK_ERRORS.exec(message)?.[1];
+  if (network) return network;
+  if (/evicted from inspector cache/i.test(message)) return "body evicted";
+  if (/No resource with given identifier|No data found for resource/i.test(message)) return "body unavailable";
+  if (/closed|destroyed/i.test(message)) return "page or context closed";
+  return /timed? ?out|timeout/i.test(message) ? "timeout" : "unclassified";
+}
+
 /** Load the trigger in the browser and return every exchange it caused, with bodies and cookies. */
 export async function runTrigger(o: TriggerOptions): Promise<CaptureResult> {
   const before = losses;
@@ -1181,7 +1195,17 @@ export async function runTrigger(o: TriggerOptions): Promise<CaptureResult> {
 
 async function trigger(o: TriggerOptions): Promise<CaptureResult> {
   const timeout = o.timeoutMs ?? TRIGGER_BUDGET_MS;
-  const deadline = Date.now() + timeout;
+  const started = Date.now();
+  const deadline = started + timeout;
+  const traceFilter = process.env.API_ANYTHING_BROWSER_TRACE;
+  const trace = (event: string, fields: Record<string, string | number | boolean> = {}, ex?: Exchange) => {
+    if (!traceFilter) return;
+    if (ex && traceFilter !== "1" && !ex.request.url.includes(traceFilter) && !ex.request.body?.includes(traceFilter))
+      return;
+    process.stderr.write(
+      `${JSON.stringify({ browserTrace: event, ms: Date.now() - started, id: ex?.id, ...fields })}\n`,
+    );
+  };
   const using = hold();
   let uncarry = () => {};
   const release = () => {
@@ -1348,6 +1372,8 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
   const byReq = new Map<Request, Exchange>();
   const reads: Promise<unknown>[] = [];
   const pending = new Map<Request, number>();
+  // A selected RPC can wait for headers or its body while the rest of the page is quiet.
+  const awaitingAnswer = new Set<Request>();
   // Resolves when the first page starts its next document: the old one's requests never finish then.
   let navigated = () => {};
   let nextDoc = new Promise<void>((r) => (navigated = r));
@@ -1380,6 +1406,8 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
   const onRequest = (req: Request) => {
     if (!mine(req)) return;
     const ex = record(req);
+    trace("request", {}, ex);
+    if (o.ready && o.match?.(ex)) awaitingAnswer.add(req);
     if (req.isNavigationRequest() && req.frame() === page.mainFrame()) {
       docs.push(ex);
       // A challenge's verify POST, cut off by the reload it triggered, would hold "quiet" and the body reads.
@@ -1409,6 +1437,13 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
   };
   const onDone = (req: Request) => {
     if (pending.delete(req)) lastActivity = Date.now();
+    const ex = byReq.get(req);
+    if (!ex) return;
+    const failure = req.failure();
+    if (failure) {
+      awaitingAnswer.delete(req);
+      trace("requestfailed", { reason: browserFailure(failure.errorText) }, ex);
+    } else trace("requestfinished", {}, ex);
   };
   /** event streams being read, each to its own bound (stream.ts), and how to stop each one sooner */
   const streamReads: Promise<unknown>[] = [];
@@ -1433,25 +1468,46 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
     const ex = record(res.request());
     // a stream is not "still loading": it is read on its own, to its bound
     const streamed = isEventStream(res.headers()["content-type"]);
-    if (streamed && pending.delete(res.request())) lastActivity = Date.now();
+    trace("response", { status: res.status(), streamed }, ex);
+    if (streamed) {
+      awaitingAnswer.delete(res.request());
+      if (pending.delete(res.request())) lastActivity = Date.now();
+    }
     const read = (async () => {
       const headers = await res.allHeaders().catch(() => res.headers());
       const contentType = headers["content-type"] ?? "";
       if (streamed) {
         const { body, truncated } = await readStream(res, ex);
+        trace("stream-end", { bytes: Buffer.byteLength(body ?? ""), truncated: !!truncated }, ex);
         ex.response = { status: res.status(), headers, body, contentType, ...(truncated ? { truncated } : {}) };
         return;
       }
-      const body = NO_BODY.has(ex.resourceType) ? undefined : await res.text().catch(() => undefined);
+      const body = NO_BODY.has(ex.resourceType)
+        ? undefined
+        : await res.text().then(
+            (text) => {
+              if (traceFilter) trace("body", { bytes: Buffer.byteLength(text) }, ex);
+              return text;
+            },
+            (e: unknown) => {
+              trace("body-error", { reason: browserFailure((e as Error).message ?? "") }, ex);
+              return undefined;
+            },
+          );
       ex.response = { status: res.status(), headers, body, contentType };
     })();
     bodies.set(ex, read);
+    const received = () => awaitingAnswer.delete(res.request());
+    void read.then(received, received);
     if (streamed) {
       streamReads.push(read.catch(() => {}));
       return;
     }
     // a body its document outlives by 2 s is not coming (Playwright never settles it)
-    const gone = nextDoc.then(() => sleep(2000));
+    const gone = nextDoc.then(async () => {
+      await sleep(2000);
+      if (!ex.response) trace("body-released-after-navigation", {}, ex);
+    });
     bounded(Promise.race([read, gone]));
   };
   /** adoptions under way: a tab that has just been reported is not in `own` yet */
@@ -1518,13 +1574,17 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
     const end = Math.min(deadline, Date.now() + capMs);
     while (Date.now() < end && !quiet()) await sleep(50);
   };
-  const answered = () => exchanges.some((e) => o.match!(e) && (e.response || e.aborted));
+  const answered = () => exchanges.some((e) => o.match!(e) && (e.response || e.aborted) && (!o.ready || o.ready(e)));
   let dropSocketSends: (() => void) | undefined;
   const waitForData = async () => {
     if (o.match) {
       // The op's own request answering is the signal; then a short settle.
       // A page quiet for a few seconds without it is not going to send it (a login wall, a 404 page).
-      while (Date.now() < deadline && !answered() && !(quiet() && Date.now() - lastActivity > MATCH_GRACE_MS))
+      while (
+        Date.now() < deadline &&
+        !answered() &&
+        !(awaitingAnswer.size === 0 && quiet() && Date.now() - lastActivity > MATCH_GRACE_MS)
+      )
         await sleep(50);
       await sleep(o.settleMs ?? 300);
       await idle(3000);
@@ -1693,7 +1753,9 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
         await Promise.allSettled(reads);
       }
     })();
-    await Promise.race([settled, grace]);
+    trace("settle", { ...wait });
+    const drained = await Promise.race([settled.then(() => true), grace.then(() => false)]);
+    trace("body-drain", { drained });
     // Streams are read to their own bounds. With a match only the op's own is waited for: the others
     // stop here, with what they sent so far.
     for (let n = -1; n !== streamReads.length; ) {
@@ -1724,6 +1786,14 @@ async function trigger(o: TriggerOptions): Promise<CaptureResult> {
       ...(cut === undefined ? {} : { cut }),
     };
   } finally {
+    if (traceFilter) {
+      for (const req of new Set([...pending.keys(), ...awaitingAnswer])) {
+        const ex = byReq.get(req);
+        if (ex && !bodies.has(ex)) trace("incomplete-at-teardown", { phase: "headers" }, ex);
+      }
+      for (const ex of bodies.keys()) if (!ex.response) trace("incomplete-at-teardown", { phase: "body" }, ex);
+    }
+    trace("teardown", { open: pending.size });
     over = true;
     page.off("framenavigated", onNavigated);
     ctx.off("request", onRequest);

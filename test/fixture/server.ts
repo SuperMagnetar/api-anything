@@ -292,6 +292,15 @@ export async function startFixture(): Promise<Fixture> {
       state.lateSeen.push(String(req.headers["sec-fetch-site"]));
       return html(200, `<!doctype html><html><body><h1 id="arrived">target</h1></body></html>`);
     }
+    if (p === "/late-rpc")
+      return html(200, `<script>fetch('/api/late-rpc'); setTimeout(() => fetch('/api/late-rpc?ready'), 1500)</script>`);
+    if (p === "/api/late-rpc") return json(res, u.searchParams.has("ready") ? 200 : 500, {});
+    if (p === "/slow-rpc") return html(200, `<script>fetch('/api/slow-rpc')</script>`);
+    if (p === "/api/slow-rpc") {
+      const timer = setTimeout(() => json(res, 200, { received: true }), 9500);
+      res.once("close", () => clearTimeout(timer));
+      return;
+    }
     // A page that settles after load: its spinner goes and its text arrives 500 ms later.
     if (p === "/settle")
       return html(

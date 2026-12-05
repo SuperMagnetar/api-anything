@@ -79,14 +79,16 @@ export function innerJson(s: string): unknown {
 /**
  * Resolve "a.b[0].c", "[1][0][2]", `a["x.y"]`, stepping into JSON-encoded strings. Undefined if any step is missing.
  * `[*]` maps the rest of the path over an array and flattens one level, skipping items where it is
- * missing (`sections[*].items`: every section's items, whichever section holds them).
+ * missing (`sections[*].items`: every section's items). `[2,3]` maps over only the listed indices.
  */
 export function getPath(obj: unknown, path?: string): unknown {
   if (!path) return obj;
   return atPath(obj, pathSteps(path));
 }
 
-const pathSteps = (path: string) => [...path.matchAll(/\[(\d+)\]|\[(\*)\]|\["((?:[^"\\]|\\.)*)"\]|[^.[\]]+/g)];
+const pathSteps = (path: string) => [
+  ...path.matchAll(/\[(\d+)\]|\[(\*|\d+(?:,\d+)+)\]|\["((?:[^"\\]|\\.)*)"\]|[^.[\]]+/g),
+];
 
 /** Whether a path maps over a list: a `[*]` step as getPath reads it, not one inside a quoted key (`["a[*]"]`). */
 export const hasWildcard = (path: string) => pathSteps(path).some((m) => m[2] !== undefined);
@@ -127,7 +129,9 @@ function atPath(obj: unknown, steps: RegExpMatchArray[]): unknown {
       if (cur == null || typeof cur !== "object") return undefined;
       if (m[2]) {
         if (!Array.isArray(cur)) return undefined;
-        const found = cur.map((x) => walk(x, i + 1)).filter((v) => v !== undefined);
+        const array = cur;
+        const items = m[2] === "*" ? array : [...new Set(m[2].split(",").map(Number))].map((n) => array[n]);
+        const found = items.map((x) => walk(x, i + 1)).filter((v) => v !== undefined);
         // items present but none has the rest of the path: the path moved, not "no results"
         return cur.length && !found.length ? undefined : found.flat();
       }

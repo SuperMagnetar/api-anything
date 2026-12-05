@@ -13,7 +13,7 @@ process.env.API_ANYTHING_HOME = HOME;
 after(() => rmSync(HOME, { recursive: true, force: true }));
 
 import { getAt, setAt, walk } from "../../src/codec.js";
-import { addOperation, fillTrigger, runOpTrigger, triggerRefusal } from "../../src/heal.js";
+import { addOperation, fillTrigger, judgeExchange, pageDown, runOpTrigger, triggerRefusal } from "../../src/heal.js";
 import { buildRequest } from "../../src/http.js";
 import { learnOperation, matches } from "../../src/learn.js";
 import { OperationSchema, type Request } from "../../src/spec.js";
@@ -70,6 +70,72 @@ const built = (op: ReturnType<typeof learn>["operation"], args: Record<string, u
 const q = (req: Request, k: string) => new URL(req.url).searchParams.get(k);
 
 /* ------------------------------------------------------ passing regressions */
+
+test("an empty round-trip browser RPC is transient and HTTP 429 remains a rate limit", () => {
+  const call = xhr({ url: "https://site.test/rpc" });
+  const { operation } = learn([call], [{}], {
+    id: call.id,
+    trigger: { url: "https://www.google.com/travel/flights/search?apiAnything=roundTrip" },
+  });
+  const response = { ...call.response!, body: "" };
+  assert.deepEqual(judgeExchange(operation, { ...call, response }), {
+    tier: 3,
+    status: 200,
+    class: "error",
+    server: true,
+    reason: "the browser RPC returned no body",
+  });
+  assert.equal(judgeExchange(operation, { ...call, response: { ...response, status: 429 } })?.class, "rate");
+});
+
+test("a throttled trigger document honors Retry-After even without a matching request", () => {
+  const finalUrl = "https://site.test/sorry";
+  const doc = xhr({ url: finalUrl });
+  const attempt = pageDown({
+    finalUrl,
+    cookies: [],
+    exchanges: [
+      {
+        ...doc,
+        resourceType: "document",
+        response: { ...doc.response!, status: 429, headers: { "retry-after": "30" } },
+      },
+    ],
+  });
+  assert.equal(attempt?.class, "rate");
+  assert.equal(attempt?.retryAfterMs, 30_000);
+});
+
+test("single-run recapture keeps only established numeric positions for a short argument", () => {
+  const request = (adults: number, nested = adults) =>
+    xhr({
+      method: "POST",
+      url: "https://site.test/api/search",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ adults, size: 3, legs: [{ adults: nested }] }),
+    });
+  const old = learn([request(123)], [{ adults: 123 }]).operation;
+  const leaves = walk(old.request);
+  const established = old.slots
+    .filter((slot) => slot.param === "adults")
+    .map((slot) => {
+      const leaf = leaves.find((l) => JSON.stringify(l.at) === JSON.stringify(slot.at))!;
+      return { slot, type: leaf.type, value: leaf.value };
+    });
+  assert.equal(established.length, 2);
+
+  assert.throws(() => learn([request(3)], [{ adults: 3 }]), /needs a second example/);
+  const recaptured = learn([request(3)], [{ adults: 3 }], { established }).operation;
+  assert.deepEqual(JSON.parse(built(recaptured, { adults: 4 }).body!), {
+    adults: 4,
+    size: 3,
+    legs: [{ adults: 4 }],
+  });
+  assert.throws(
+    () => learn([request(3, 2)], [{ adults: 3 }], { established }),
+    /does not match every established position/,
+  );
+});
 
 test("round-trip: unicode, emoji, RTL, spaces and URL-special chars in query, path, form and JSON", () => {
   const tricky = ["café ☕ 🚀", "مرحبا بالعالم", "a&b=c#d%e+f", `say "hi" 'there'`, "x".repeat(5000), "a/b?c"];

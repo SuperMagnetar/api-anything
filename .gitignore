@@ -11,3 +11,24 @@ verify-live/
 _site/
 .wrangler/
 docs/media/explainer/frames/
+
+# Local API Anything state and diagnostic output
+.api-anything/
+captures/
+sessions/
+flight-debug/
+response-*.txt
+/google-flights-live*.json
+sites/google-flights-live*.json
+/google-flights-live.backup-*.json
+/profile/
+/settings.json
+/key.json
+/key-salt.json
+/sealed.json
+/data-key.dpapi
+/serve-token
+/write.key
+.env
+.env.*
+!.env.example

@@ -23,11 +23,13 @@ import {
   judge,
   type Observed,
   pickedShape,
+  retryAfter,
 } from "./classify.js";
 import { asText, escapeTemplate, fillTemplate, getAt, type Step, setAt, templateRefs, walk } from "./codec.js";
 import { acceptedConfirms, recordedConfirms } from "./confirm.js";
 import { DEADLINE, DeadlineExceeded, within } from "./deadline.js";
 import { capOutput, extract, tagsOf } from "./extract.js";
+import { roundTripUrl } from "./google-flights.js";
 import { buildRequest, MAX_BODY_BYTES, MAX_REDIRECTS, ownMatch, publicAddress, REDIRECT, refusal } from "./http.js";
 import {
   type Args,
@@ -36,6 +38,7 @@ import {
   asGenerated,
   capturePages,
   checkExamples,
+  type Established,
   hashLike,
   learnOperation,
   matches,
@@ -166,6 +169,26 @@ export const PROFILE_HINT =
 const encoded = (args: Args) =>
   Object.fromEntries(Object.entries(args).map(([k, v]) => [k, encodeURIComponent(asText(v))]));
 
+function isRoundTripTrigger(url: string): boolean {
+  return (
+    url.startsWith("https://www.google.com/travel/flights/search?") &&
+    new URL(url).searchParams.get("apiAnything") === "roundTrip"
+  );
+}
+
+function fillFlightTriggerUrl(url: string): string {
+  if (!isRoundTripTrigger(url)) return url;
+  const q = new URL(url).searchParams;
+
+  return roundTripUrl(
+    q.get("origin") ?? "",
+    q.get("destination") ?? "",
+    q.get("departureDate") ?? "",
+    q.get("returnDate") ?? "",
+    Number(q.get("adults") ?? "1"),
+  );
+}
+
 /** Fill `{param}` in a trigger. URL parts are percent-encoded; step values are typed as given. */
 export function fillTrigger(t: Trigger, args: Args): Trigger {
   const enc = encoded(args);
@@ -179,7 +202,7 @@ export function fillTrigger(t: Trigger, args: Args): Trigger {
     };
   };
   return {
-    url: fillTemplate(t.url, enc),
+    url: fillFlightTriggerUrl(fillTemplate(t.url, enc)),
     ...(t.softFrom ? { softFrom: fillTemplate(t.softFrom, enc) } : {}),
     ...(t.steps ? { steps: t.steps.map(step) } : {}),
   };
@@ -601,7 +624,10 @@ function pickHit(op: Operation, hits: Exchange[], args: Args): Exchange | undefi
   const answered = hits.filter((e) => (e.response || e.aborted) && carriesArgs(op, e, args));
   const score = (e: Exchange) => {
     try {
-      return e.aborted || judgeExchange(op, e)?.class === "ok" ? 1 : 0;
+      if (e.aborted) return 1;
+      const result = judgeExchange(op, e);
+      if (op.readOnly && result?.class === "rate") return 2;
+      return result?.class === "ok" ? 1 : 0;
     } catch (x) {
       if (x instanceof DeadlineExceeded) return 0;
       throw x;
@@ -672,11 +698,25 @@ export async function runOpTrigger(
   // Intercepted, a write's confirm sends nothing, so learning accepts it. For real, only what its
   // learning recorded is accepted, the question asked with this call's values; a read accepts none.
   const confirm = o.intercept ? () => true : once ? recordedConfirms(op.trigger.confirms ?? [], args) : undefined;
+  const rejected = new WeakSet<Exchange>();
+  const ready = (e: Exchange) => {
+    if (rejected.has(e)) return false;
+    try {
+      const result = judgeExchange(op, e);
+      if (result?.class === "rate" || result?.class === "blocked") return true;
+      if (e.response?.body && result?.class === "ok" && carriesArgs(op, e, args)) return true;
+    } catch (x) {
+      if (!(x instanceof DeadlineExceeded)) throw x;
+    }
+    rejected.add(e);
+    return false;
+  };
   const capture = await runTrigger({
     ...t,
     profileDir: profileDir(),
     intercept,
     match: isHit,
+    ...(op.readOnly && isRoundTripTrigger(op.trigger.url) ? { ready } : {}),
     confirm,
     jar: attachedJar(site, shared),
   });
@@ -746,10 +786,16 @@ function lastLoad(capture: CaptureResult): Exchange["response"] {
     .at(-1)?.response;
 }
 
-/** The trigger page's own failure (a 5xx): its requests never fired, which says nothing about the op. */
+/** The trigger page itself was throttled or could not load. */
 export function pageDown(capture: CaptureResult): Attempt | undefined {
-  const status = lastLoad(capture)?.status;
-  return status !== undefined && status >= 500
+  const page = lastLoad(capture);
+  if (!page) return undefined;
+  const { status } = page;
+  if (status === 429) {
+    const { text, ms } = retryAfter(page.headers);
+    return { tier: 3, class: "rate", status, reason: `the trigger page answered HTTP 429${text}`, retryAfterMs: ms };
+  }
+  return status >= 500
     ? { tier: 3, class: "error", status, server: true, reason: `the trigger page answered HTTP ${status}` }
     : undefined;
 }
@@ -818,17 +864,25 @@ export function challengePage(capture: CaptureResult): Attempt | undefined {
 export function judgeExchange(op: Operation, e: Exchange): Attempt | undefined {
   const r = e.response;
   if (!r) return undefined;
-  return {
-    tier: 3,
+  const result = judged(op, {
     status: r.status,
-    ...judged(op, {
-      status: r.status,
-      headers: r.headers,
-      body: r.body ?? "",
-      url: e.request.url,
-      truncated: r.truncated,
-    }),
-  };
+    headers: r.headers,
+    body: r.body ?? "",
+    url: e.request.url,
+    truncated: r.truncated,
+  });
+  // An empty RPC response cannot establish that the request or response recipe moved.
+  if (
+    result.class === "drift" &&
+    op.readOnly &&
+    isRoundTripTrigger(op.trigger.url) &&
+    r.status >= 200 &&
+    r.status < 300 &&
+    !r.body?.trim()
+  ) {
+    return { tier: 3, status: r.status, class: "error", server: true, reason: "the browser RPC returned no body" };
+  }
+  return { tier: 3, status: r.status, ...result };
 }
 
 /** `judge`, held to `DEADLINE.read`: an answer built to be slow to read throws `DeadlineExceeded`, never a drift. */
@@ -2053,11 +2107,34 @@ const withDefaults = (op: Operation, args: Args): Args => {
   return out;
 };
 
-/** Args the learner can locate: every param present, values distinct and 3+ chars. */
-function learnable(op: Operation, a: Args): boolean {
+function establishedPlaces(op: Operation): Established[] {
+  // Where the op fills each param: a place the page filled with its own value can keep it (learn's paramSlots).
+  const was = walk(op.request);
+  const wasThere = new Map(was.map((l) => [JSON.stringify(l.at), l]));
+  const own = op.slots.filter((slot) => slot.param || slot.template);
+  const placed = new Set(own.map((slot) => JSON.stringify(slot.at)));
+  return own.flatMap((slot) => {
+    const leaf = wasThere.get(JSON.stringify(slot.at));
+    if (!leaf) return [];
+    const pattern = op.params.find((p) => p.name === slot.param)?.pattern;
+    const around = arrayAround(was, slot.at, placed);
+    return [
+      {
+        slot,
+        type: leaf.type,
+        value: leaf.value,
+        ...(pattern !== undefined ? { pattern } : {}),
+        ...(around !== undefined ? { around } : {}),
+      },
+    ];
+  });
+}
+
+/** Args the learner can locate: every param present, values distinct and locatable. */
+function learnable(op: Operation, a: Args, established: Established[]): boolean {
   if (op.params.some((p) => a[p.name] === undefined)) return false;
   try {
-    checkExamples(a, "args");
+    checkExamples(a, "args", undefined, established);
     return true;
   } catch {
     return false;
@@ -2084,7 +2161,7 @@ function becameWrite(op: Operation, candidate: Operation): string | undefined {
  * Rescan, then recapture; a candidate is saved only after `validate` (a replay) says ok.
  * A write's validation is the write itself, so a write gets exactly one validation in total.
  * Recapture learns from the call's args (defaults filled) when they can be located, else from the
- * op's examples, so a short arg ("page=2") or an omitted optional one never loses a slot.
+ * op's examples. A short integer can reuse the existing whole-leaf positions.
  */
 export async function healOperation(
   site: string,
@@ -2136,7 +2213,8 @@ export async function healOperation(
     op,
     Object.fromEntries(op.params.flatMap((p) => (p.example !== undefined ? [[p.name, p.example]] : []))),
   );
-  const learnArgs = learnable(op, callArgs) || !learnable(op, examples) ? callArgs : examples;
+  const established = establishedPlaces(op);
+  const learnArgs = learnable(op, callArgs, established) || !learnable(op, examples, established) ? callArgs : examples;
   let run: TriggerRun;
   try {
     run = await runOpTrigger(site, op, learnArgs, { intercept: !op.readOnly });
@@ -2205,26 +2283,6 @@ export async function healOperation(
   let fresh: Operation;
   let sessionValues: Record<string, string>;
   let settings: string[];
-  // Where the op fills each param: a place the page filled with its own value can keep it (learn's paramSlots).
-  const was = walk(op.request);
-  const wasThere = new Map(was.map((l) => [JSON.stringify(l.at), l]));
-  const own = op.slots.filter((slot) => slot.param || slot.template);
-  const placed = new Set(own.map((slot) => JSON.stringify(slot.at)));
-  const established = own.flatMap((slot) => {
-    const leaf = wasThere.get(JSON.stringify(slot.at));
-    if (!leaf) return [];
-    const pattern = op.params.find((p) => p.name === slot.param)?.pattern;
-    const around = arrayAround(was, slot.at, placed);
-    return [
-      {
-        slot,
-        type: leaf.type,
-        value: leaf.value,
-        ...(pattern !== undefined ? { pattern } : {}),
-        ...(around !== undefined ? { around } : {}),
-      },
-    ];
-  });
   try {
     ({
       operation: fresh,
@@ -2233,6 +2291,7 @@ export async function healOperation(
     } = learnOperation({
       exchanges,
       pages: capturePages(run.capture),
+      accepts: seen?.class === "ok" ? (e) => e === run.matched : undefined,
       examples: [learnArgs],
       cookies: run.capture.cookies,
       storage: run.capture.storage,

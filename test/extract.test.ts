@@ -18,6 +18,19 @@ import {
 } from "../src/extract.js";
 import { ResponseSchema } from "../src/spec.js";
 
+test("an extract path combines selected lists from a nested RPC payload", () => {
+  const recipe = ResponseSchema.parse({ format: "json", extract: "[0][0][2][2,3][0]", pick: ["price=[0]"] });
+  const payload = (top: unknown, other: unknown) =>
+    JSON.stringify([[["wrb.fr", "example", JSON.stringify([[[[999]]], null, top, other])]]]);
+  assert.deepEqual(extract(recipe, payload([[[2100]]], [[[1900], [2400]]])), [
+    { price: 2100 },
+    { price: 1900 },
+    { price: 2400 },
+  ]);
+  assert.deepEqual(extract(recipe, payload([[]], null)), []);
+  assert.equal(extract(recipe, payload(null, null)), undefined);
+});
+
 test("pick preserves an own __proto__ field without changing the output prototype", () => {
   const data = JSON.parse('{"__proto__":{"id":1},"name":"record"}');
   const result = pick(data, ["__proto__", "name"]) as Record<string, unknown>;

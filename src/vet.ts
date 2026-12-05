@@ -6,7 +6,7 @@
 import { parse } from "tldts";
 import { walk } from "./codec.js";
 import { siteOf } from "./domain.js";
-import { fieldSelector, parsePath, pickName, returnedFields } from "./extract.js";
+import { fieldSelector, hasWildcard, parsePath, pickName, returnedFields } from "./extract.js";
 import { linkProblems } from "./links.js";
 import {
   credentialName,
@@ -773,7 +773,7 @@ export function pagingProblems(op: Operation): string[] {
     // `path~regex`: the path is checked here, the regex with every other regex of the op (`regexes`)
     const path = p.next.split("~")[0]!;
     if (path.length > LIMITS.regex) out.push(`paging next is ${path.length} characters; at most ${LIMITS.regex}`);
-    else if (path.includes("[*]")) out.push(`paging next ${JSON.stringify(path)} names many values, not one value`);
+    else if (hasWildcard(path)) out.push(`paging next ${JSON.stringify(path)} names many values, not one value`);
     else if (!ONE_VALUE_PATH.test(path)) out.push(`paging next ${JSON.stringify(path)} is not a path`);
     if (path !== p.next)
       try {

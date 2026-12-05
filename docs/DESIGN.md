@@ -152,13 +152,15 @@ Input: the captured exchanges plus one or two example arg sets. Output: an Opera
    accept*, content-type, sec-*) are never slots. A `true`/`false`/`null` example binds only to the
    leaf named like the param, even when it is the only such flag. An array or object example binds to the equal JSON container. Example
    values must be distinct and at least 3 chars: a shorter one found by substring in one capture is ambiguous.
-   A shorter value (`US`, `page=2`, a small enum) is accepted only with a second example that differs, and its
+   During initial learning, a shorter value (`US`, `page=2`, a small enum) needs a second example that differs, and its
    run. A param with a short value in either example (`USA`, then `US`) is then placed only where a whole decoded leaf equals its value in run 1 and equals the other example at the
    same place in run 2, never inside a longer leaf; a leaf that equals it and does not follow (`gl=US` on every
    request, `size: 2` beside `page: 2`) is no slot. The same both-runs match says which request carries it, endpoint by endpoint:
    run 2's evidence counts for the request with the same method, host and path (a path segment may differ the way the
    examples do), so another endpoint's `country=CA` does not vouch for a feed that always asks for `US`.
-   Without that evidence the example is refused, with a hint to pass a second one. A known limit: two leaves that both
+   Without that evidence the example is refused, with a hint to pass a second one.
+   A one-run recapture can reuse established whole-leaf integer slots for a short integer when every
+   position carries the example with the same leaf type. It discovers no additional slots for that parameter. A known limit: two leaves that both
    follow the examples (`{"page":1,"counter":1}`, then `{"page":2,"counter":2}`) both become slots for the param, with
    the warning below; two runs cannot tell them apart. If a value appears in several unrelated places,
    record all of them but warn. (Google Flights reuses the destination as the return-leg origin.)
@@ -1511,7 +1513,7 @@ not a way past a bot wall: a wall seen through a proxy still answers `blocked`, 
 
 ## Response extraction and token efficiency
 
-`response.extract` (dot/bracket path; `[*]` maps the rest over an array and flattens one level, skipping items without it, undefined when none has it) → optional `pick` (list of paths kept per item, or per
+`response.extract` (dot/bracket path; `[*]` maps the rest over an array and flattens one level, skipping items without it, undefined when none has it; `[2,3]` maps over those array indices only) → optional `pick` (list of paths kept per item, or per
 object; `name=path` renames, `name=path~regex` keeps what the regex's group 1 finds in a string; a picked item left empty, such as a shelf or an ad, is dropped) → a hard output cap (the
 result is never over it) with a truncation note that says what was cut. Arrays are cut at an item
 boundary, an item too big on its own is cut rather than dropped, strings are cut as strings, and
@@ -1622,6 +1624,16 @@ grace other bodies get. With an op's match the run waits for the op's own stream
 stops the others where they are; with none (learning) it waits for each to its bound, inside the
 run's deadline. WebSocket messages are not answers: a page's socket sends are guarded (Writes), and
 what a socket receives is never captured.
+An operation with a response-readiness predicate keeps an outstanding matching request eligible
+until its body is collected, it fails, or the existing run deadline is reached. Ordinary background
+requests still age out of the network-quiet check. Event streams keep their own bounds.
+
+For browser diagnostics, set `API_ANYTHING_BROWSER_TRACE=GetShoppingResults` to trace requests
+whose URL or request body contains the supplied literal, or use `1` to trace all requests. The
+JSON lines on stderr contain elapsed milliseconds, local exchange IDs, lifecycle events, response
+status, body byte lengths, and fixed failure categories. URLs, request and response bodies, and
+headers are excluded.
+
 For HTML-only pages, `response.format:
 "html"` with a selector recipe `{ items: "<css>", fields: { name: "<css>[@attr]" } }` parsed
 in Node; a field written `all:<css>[@attr]` returns every match as a list (a book's genres). An

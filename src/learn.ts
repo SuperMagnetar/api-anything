@@ -94,7 +94,7 @@ export interface LearnInput {
   derived?: { at: Step[]; path: string }[];
 }
 
-type Established = {
+export type Established = {
   slot: Slot;
   type: Leaf["type"];
   value: string;
@@ -549,16 +549,22 @@ const VOLATILE_KEY = /^(doc_?id|query_?id|document_?id|sha256_?hash|query_?hash|
 const key = (at: Step[]) => JSON.stringify(at);
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/**
- * Example values are distinct and can be located. A short one can only with `other`, the other
- * example set, holding a different value for the same param: it is then placed where a whole leaf
- * equals it in its run and the other value in the other run.
- */
-export function checkExamples(args: Args, label: string, other?: Args): void {
+function fixedShortPlaces(name: string, value: unknown, established: Established[] = []): Established[] {
+  if (!isShort(value) || !/^-?\d+$/.test(asText(value))) return [];
+  const own = established.filter((e) => e.slot.param === name || e.slot.template?.includes(`{${name}}`));
+  return own.every((e) => e.slot.template === undefined && /^-?\d+$/.test(e.value)) ? own : [];
+}
+
+/** Short examples need a distinct second run or established whole numeric slots for recapture. */
+export function checkExamples(args: Args, label: string, other?: Args, established?: Established[]): void {
   const seen = new Map<string, string>();
   for (const [name, v] of Object.entries(args)) {
     const s = asText(v).toLowerCase();
-    if (isShort(v) && (other?.[name] === undefined || asText(other[name]).toLowerCase() === s))
+    if (
+      isShort(v) &&
+      (other?.[name] === undefined || asText(other[name]).toLowerCase() === s) &&
+      !fixedShortPlaces(name, v, established).length
+    )
       throw new Error(
         `${label} ${name}=${JSON.stringify(v)}: example values need at least 3 characters to be located. ` +
           `A shorter one needs a second example with a different value, run on its own page (--example2 ${name}=..., and --from2 when learning from captures): ` +
@@ -574,9 +580,9 @@ export function checkExamples(args: Args, label: string, other?: Args): void {
 }
 
 /** Both example sets can be located; the second should name the same params as the first. */
-function checkExampleSets({ examples: [args1, args2], exchanges2 }: LearnInput, warnings: string[]): void {
+function checkExampleSets({ examples: [args1, args2], exchanges2, established }: LearnInput, warnings: string[]): void {
   // a second example without its run proves nothing about a short value
-  checkExamples(args1, "example", exchanges2 && args2);
+  checkExamples(args1, "example", exchanges2 && args2, exchanges2 && args2 ? undefined : established);
   if (!args2) return;
   checkExamples(args2, "example 2", exchanges2 && args1);
   const k1 = Object.keys(args1).sort().join();
@@ -816,6 +822,7 @@ function paramSlots(
   live: (v: string) => boolean = () => false,
   untriggered: Set<string> = new Set(),
   lookupOnly: Set<string> = new Set(),
+  recapture = false,
 ): { slots: Slot[]; types: Map<string, Param["type"]> } {
   const slots: Slot[] = [];
   const types = new Map<string, Param["type"]>();
@@ -835,6 +842,18 @@ function paramSlots(
       if (!at.length) throw notFound(name, raw);
       for (const a of at) slots.push({ param: name, at: a });
       types.set(name, Array.isArray(raw) ? "array" : "object");
+      continue;
+    }
+    const fixed = recapture ? fixedShortPlaces(name, raw, established) : [];
+    if (fixed.length) {
+      const exact = fixed.map((e) =>
+        leaves.find(
+          (l) => key(l.at) === key(e.slot.at) && !l.container && l.type === e.type && l.value === asText(raw),
+        ),
+      );
+      if (exact.some((leaf) => !leaf))
+        throw new Error(`short numeric parameter "${name}" does not match every established position`);
+      found.set(name, { exact: exact.filter((leaf): leaf is Leaf => leaf !== undefined), part: [] });
       continue;
     }
     const { exact, part } = scalarHits(name, raw, leaves, short.has(name));
@@ -2216,6 +2235,7 @@ function learn(
       (v) => !!live?.has(v),
       new Set(unplaced(input.trigger, args1)),
       derived.params,
+      !input.exchanges2 || !examples[1],
     );
   } catch (e) {
     if (!derived.unproven.length) throw e;

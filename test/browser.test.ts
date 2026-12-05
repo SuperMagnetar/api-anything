@@ -16,7 +16,7 @@ import {
   waitReport,
 } from "../src/browser.js";
 import { learnGuard } from "../src/heal.js";
-import type { TriggerStep } from "../src/types.js";
+import type { Exchange, TriggerStep } from "../src/types.js";
 import { type Fixture, PUBLIC_BEARER, startFixture } from "./fixture/server.js";
 
 // the browser keeps what it learned about the installed Chrome under the home: not the user's own
@@ -213,6 +213,46 @@ describe("browser", { skip: !browserAvailable() && "no Chromium browser installe
       );
     });
     assert.deepEqual(unhandled, []);
+  });
+
+  test("a matching failure keeps the capture open for a later usable response", async () => {
+    const match = (e: Exchange) => new URL(e.request.url).pathname === "/api/late-rpc";
+    const r = await runTrigger({
+      url: `${fx.url}/late-rpc`,
+      profileDir,
+      match,
+      ready: (e) => e.response?.status === 200,
+      timeoutMs: 8000,
+    });
+    assert.equal(r.wait?.ended, "answered");
+    assert.deepEqual(
+      r.exchanges.filter(match).map((e) => e.response?.status),
+      [500, 200],
+    );
+  });
+
+  test("a matching request awaiting headers keeps the page open past generic network quiet", async () => {
+    const match = (e: Exchange) => new URL(e.request.url).pathname === "/api/slow-rpc";
+    const r = await runTrigger({
+      url: `${fx.url}/slow-rpc`,
+      profileDir,
+      match,
+      ready: (e) => e.response?.status === 200,
+      timeoutMs: 13_000,
+    });
+    assert.equal(r.wait?.ended, "answered");
+    assert.equal(r.exchanges.find(match)?.response?.body, '{"received":true}');
+
+    const expired = await runTrigger({
+      url: `${fx.url}/slow-rpc`,
+      profileDir,
+      match,
+      ready: (e) => e.response?.status === 200,
+      timeoutMs: 1500,
+    });
+    assert.equal(expired.wait?.ended, "deadline");
+    assert.ok(expired.exchanges.find(match));
+    assert.equal(expired.exchanges.find(match)?.response, undefined);
   });
 
   test("a wait step ends on its condition (a selector's state, text on the page), or fails at its own limit", async () => {
