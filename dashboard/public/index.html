@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Fare Atlas</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">✈</span> Fare Atlas</a>
+    <nav aria-label="Dashboard">
+      <a href="#overview"><span aria-hidden="true">▦</span> Overview</a>
+      <a href="#calendar"><span aria-hidden="true">▦</span> Fare calendar</a>
+      <a href="#watches"><span aria-hidden="true">☆</span> Watchlist</a>
+      <a href="#queue"><span aria-hidden="true">≡</span> Search queue</a>
+      <a href="#alerts"><span aria-hidden="true">◈</span> Alerts</a>
+      <a href="#settings"><span aria-hidden="true">⚙</span> Settings</a>
+    </nav>
+    <div class="sidebar-footer"><span class="dot"></span><span id="mode">Local workspace</span></div>
+  </aside>
+  <main id="main" aria-busy="true">
+    <div class="shell">
+      <div class="top-line"><span id="breadcrumb">Overview</span><button class="quiet" id="refresh" type="button">Refresh</button></div>
+      <div id="content"><p>Loading fare data…</p></div>
+    </div>
+  </main>
+  <div id="feedback" role="status" aria-live="polite" hidden></div>
+  <dialog id="editor" aria-labelledby="editor-title"></dialog>
+</body>
+</html>

@@ -510,3 +510,8 @@ node --import tsx --test test/calendar-watch.test.ts test/calendar-flights.test.
 - Confirm return selection, full itineraries and per-segment flight numbers.
 - Add multi-city searches, flexible dates and multiple-airport comparisons.
 - Build a local dashboard and surface historical quotes and shared travel-cost comparisons.
+
+## Local dashboard
+
+[Fare Atlas](dashboard/README.md) provides calendar and exact-date comparisons, watch
+management, airport costs, queue and alert views, and explicit synthetic sweeps.

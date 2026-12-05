@@ -94,10 +94,12 @@ export class CalendarWatchStore {
     return Number(row.changes);
   }
 
-  enqueue(asOfDate: string): number {
+  enqueue(asOfDate: string, watchId?: string): number {
+    const target = providerIdSchema.optional().parse(watchId);
     return this.#transaction(() => {
       let added = 0;
       for (const watch of this.list()) {
+        if (target && watch.id !== target) continue;
         const { requests } = watchWorkload(watch, asOfDate);
         if (
           this.db
@@ -115,21 +117,28 @@ export class CalendarWatchStore {
     return (this.db.prepare("SELECT * FROM calendar_watch_jobs ORDER BY id").all() as unknown as JobRow[]).map(job);
   }
 
-  claimNext(): WatchJob | undefined {
+  claimNext(watchId?: string): WatchJob | undefined {
+    const target = providerIdSchema.optional().parse(watchId) ?? null;
     const row = this.db
       .prepare(`
       UPDATE calendar_watch_jobs SET status = 'running'
-      WHERE id = (SELECT id FROM calendar_watch_jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+      WHERE id = (SELECT id FROM calendar_watch_jobs
+        WHERE status = 'queued' AND (? IS NULL OR watch_id = ?) ORDER BY id LIMIT 1)
       RETURNING *
     `)
-      .get() as unknown as JobRow | undefined;
+      .get(target, target) as unknown as JobRow | undefined;
     return row && job(row);
   }
 
   /** Call after acquiring the process-safe scheduler lock. */
-  recoverInterrupted(): number {
+  recoverInterrupted(watchId?: string): number {
+    const target = providerIdSchema.optional().parse(watchId) ?? null;
     return Number(
-      this.db.prepare("UPDATE calendar_watch_jobs SET status = 'queued' WHERE status = 'running'").run().changes,
+      this.db
+        .prepare(
+          "UPDATE calendar_watch_jobs SET status = 'queued' WHERE status = 'running' AND (? IS NULL OR watch_id = ?)",
+        )
+        .run(target, target).changes,
     );
   }
 
@@ -137,11 +146,14 @@ export class CalendarWatchStore {
     this.db.prepare("UPDATE calendar_watch_jobs SET status = 'queued' WHERE id = ? AND status = 'running'").run(id);
   }
 
-  queuedCount(): number {
+  queuedCount(watchId?: string): number {
+    const target = providerIdSchema.optional().parse(watchId) ?? null;
     return (
-      this.db.prepare("SELECT COUNT(*) AS count FROM calendar_watch_jobs WHERE status = 'queued'").get() as {
-        count: number;
-      }
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM calendar_watch_jobs WHERE status = 'queued' AND (? IS NULL OR watch_id = ?)",
+        )
+        .get(target, target) as { count: number }
     ).count;
   }
 

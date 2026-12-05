@@ -49,6 +49,7 @@
     "lint": "biome ci .",
     "format": "biome check --write .",
     "demo": "node examples/research.mjs",
+    "dashboard": "tsx dashboard/main.ts",
     "smoke:pack": "node --import tsx test/smoke-pack.ts",
     "verify:live": "node --import tsx test/verify-live.ts run",
     "ci:local": "npm run lint && npm run check && npm test && npm run smoke:pack",

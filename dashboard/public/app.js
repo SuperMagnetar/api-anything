@@ -1,0 +1,532 @@
+import {
+  dateLabel,
+  drawChart,
+  empty,
+  escape,
+  heatmap,
+  labels,
+  money,
+  offset,
+  panel,
+  priceHistory,
+  tag,
+} from "./charts.js";
+import { costForm, readCost, readWatch, summarizeThreshold, watchEditor } from "./forms.js";
+
+const content = document.querySelector("#content");
+const main = document.querySelector("#main");
+const dialog = document.querySelector("#editor");
+const feedback = document.querySelector("#feedback");
+const pages = {
+  overview: "Overview",
+  calendar: "Fare calendar",
+  watches: "Watchlist",
+  queue: "Search queue",
+  alerts: "Alerts",
+  settings: "Settings",
+};
+const cities = { FCO: "Rome", LIS: "Lisbon", AKL: "Auckland", CDG: "Paris", HND: "Tokyo", LHR: "London" };
+const name = (watch) => escape(cities[watch.destination] ?? watch.destination);
+const route = (origin, destination) => `${escape(origin)} → ${escape(destination)}`;
+const count = (value) => Number(value).toLocaleString("en");
+let state;
+let watchId;
+let from;
+let pair;
+let activeCost;
+let refreshId = 0;
+let feedbackTimer;
+function theme(value) {
+  document.documentElement.dataset.theme = value;
+  localStorage.setItem("fare-atlas-theme", value);
+}
+theme(localStorage.getItem("fare-atlas-theme") === "light" ? "light" : "dark");
+
+function notify(message) {
+  clearTimeout(feedbackTimer);
+  feedback.textContent = message;
+  feedback.hidden = false;
+  feedbackTimer = setTimeout(() => {
+    feedback.hidden = true;
+  }, 6000);
+}
+
+async function api(path, data) {
+  const response = await fetch(
+    path,
+    data === undefined
+      ? undefined
+      : {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(data),
+        },
+  );
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error ?? "Request failed.");
+  return result;
+}
+
+async function load(announce = false) {
+  const previousAlertId = Math.max(0, ...(state?.alerts ?? []).map((alert) => alert.id));
+  const requestId = ++refreshId;
+  const params = new URLSearchParams();
+  if (watchId) params.set("watch", watchId);
+  if (from) params.set("from", from);
+  if (pair) {
+    params.set("departure", pair[0]);
+    params.set("return", pair[1]);
+  }
+  main.setAttribute("aria-busy", "true");
+  try {
+    const next = await api(`/api/state?${params}`);
+    if (requestId !== refreshId) return;
+    state = next;
+    watchId = state.watch?.id;
+    render();
+    if (announce && state.notifications.channel !== "off") {
+      const newAlerts = state.alerts.filter((alert) => alert.id > previousAlertId);
+      deliverDesktop(newAlerts);
+      if (newAlerts.length) notify(`${newAlerts.length} new fare alerts.`);
+    }
+  } catch (error) {
+    if (!state) content.textContent = error.message;
+    notify(error.message);
+  } finally {
+    if (requestId === refreshId) main.setAttribute("aria-busy", "false");
+  }
+}
+
+function heading(title, detail, controls = "") {
+  return `<header class="page-head"><div><h1>${title}</h1><p>${detail}</p></div><div class="controls">${controls}</div></header>`;
+}
+
+function watchPicker() {
+  const options = state.watches.filter((watch) => !watch.archived || watch.id === watchId);
+  return options.length
+    ? `<select id="watch-picker" aria-label="Destination watch">${options
+        .map(
+          (watch) => `
+    <option value="${escape(watch.id)}" ${watch.id === watchId ? "selected" : ""}>${name(watch)} · ${route(watch.discoveryAirport, watch.destination)}</option>`,
+        )
+        .join("")}</select>`
+    : "";
+}
+const metric = (title, value, note) =>
+  `<article class="metric"><span class="caption">${title}</span><span class="value">${value}</span><small>${note}</small></article>`;
+
+function cooldown(provider) {
+  const until = provider.cooldownUntilMs;
+  if (!until || until <= state.now) return "";
+  return `Cooling down until ${new Intl.DateTimeFormat("en", { dateStyle: "short", timeStyle: "short" }).format(until)}`;
+}
+
+function health() {
+  return panel(
+    "Provider health",
+    "Latest recorded outcome per provider",
+    state.providers.length
+      ? `<ul class="list">${state.providers
+          .map(
+            (row) => `<li><div><strong>${escape(row.provider)}</strong>
+      <small>${cooldown(row) || `${row.kind === "calendar" ? "Calendar" : "Exact-date"} · ${dateLabel(row.checkedAtMs)}`}</small>
+      </div><div class="badges">${tag(cooldown(row) ? "rate-limited" : row.status)}${row.synthetic ? tag("synthetic") : ""}</div></li>`,
+          )
+          .join("")}</ul>`
+      : empty("No provider observations yet."),
+  );
+}
+
+function recent() {
+  return panel(
+    "Recent searches",
+    "",
+    state.recent.length
+      ? `<div class="scroll"><table>
+    <thead><tr><th>Route</th><th>Result</th><th class="num">Elapsed</th></tr></thead>
+    <tbody>${state.recent
+      .slice(0, 8)
+      .map(
+        (row) => `<tr><td><strong>${route(row.origin, row.destination)}</strong>
+      <small>${row.kind === "calendar" ? "Calendar" : "Exact-date"} · ${dateLabel(row.checkedAtMs)}</small></td>
+      <td><span class="badges">${tag(row.status)}${row.synthetic ? tag("synthetic") : ""}</span></td>
+      <td class="num">${count(row.elapsedMs)} ms</td></tr>`,
+      )
+      .join("")}</tbody></table></div>`
+      : empty("No searches recorded."),
+  );
+}
+
+function deals() {
+  const data = state.prices?.deals ?? [];
+  return panel(
+    "Discovered deals",
+    "Complete, current quotes meeting the discovery thresholds",
+    data.length
+      ? `<ul class="list">${data
+          .slice(0, 6)
+          .map(
+            (row) => `<li>
+      <button class="link" data-pair="${row.departureDate}/${row.returnDate}">${dateLabel(row.departureDate)} to ${dateLabel(row.returnDate)}</button>
+      <div class="num"><strong>${money(row.fare, state.watch.currency)}</strong>
+      <small>${labels(row, "indicative")}</small></div></li>`,
+          )
+          .join("")}</ul>`
+      : empty("No quotes in this window meet the thresholds."),
+  );
+}
+
+function comparisons() {
+  const rows = state.prices?.comparisons ?? [];
+  const currency = state.watch?.currency ?? "USD";
+  let rank = 0;
+  const markup = rows
+    .map((row) => {
+      const ranked = Boolean(row.costs && !row.price?.stale);
+      const position = ranked ? ++rank : "—";
+      const air = money(row.price?.groupFareMinor, currency);
+      return `<tr><td>${position}</td><td><strong>${escape(row.origin)}</strong><small>${escape(row.provider)}</small></td>
+      <td>${row.price ? labels({ ...row, stale: row.price.stale }, "verified") : tag(row.status)}</td>
+      <td class="num">${air}</td><td class="num">${money(row.costs?.drivingMinor, currency, false)}</td>
+      <td class="num">${money(row.costs?.parkingMinor, currency, false)}</td>
+      <td class="num"><strong>${money(row.costs?.groupTotalMinor, currency, false)}</strong></td></tr>`;
+    })
+    .join("");
+  return panel(
+    "Secondary-airport comparison",
+    "Group totals include fuel and parking. Stale fares and missing cost settings are unranked.",
+    rows.length
+      ? `<div class="scroll"><table><thead><tr><th>Rank</th><th>Airport</th><th>Price status</th>
+      <th class="num">Airfare</th><th class="num">Fuel</th><th class="num">Parking</th><th class="num">Total</th></tr></thead>
+      <tbody>${markup}</tbody></table></div>`
+      : empty("No exact-date observations for these secondary airports."),
+  );
+}
+
+function queue(compact = false) {
+  return panel(
+    "Search queue",
+    `${state.pending} pending · calendar discovery and exact-date verification`,
+    state.jobs.length
+      ? `<div class="scroll"><table><thead><tr><th>Route</th><th>Kind</th><th>Job</th><th>Outcome</th></tr></thead>
+      <tbody>${state.jobs
+        .slice(0, compact ? 4 : 40)
+        .map(
+          (job) => `<tr><td><strong>${route(job.origin, job.destination)}</strong>
+      <small>${job.date ? dateLabel(job.date) : escape(job.sweep)}</small></td><td>${escape(job.kind)}</td>
+      <td>${tag(job.status)}</td><td>${job.outcome ? tag(job.outcome) : "—"}</td></tr>`,
+        )
+        .join("")}</tbody></table></div>`
+      : empty("No jobs in this database."),
+    compact ? '<a class="button" href="#queue">View queue</a>' : "",
+  );
+}
+
+function workload() {
+  const estimate = state.workload;
+  return panel(
+    "Estimated workload",
+    state.watch ? `${name(state.watch)} · rolling from ${dateLabel(state.today)}` : "",
+    estimate
+      ? `<ul class="list">
+      <li><span>Calendar searches within budget</span><strong>${count(estimate.calendarSearches)} of ${count(estimate.availableCalendarWindows)}</strong></li>
+      <li><span>Departure and return pairs</span><strong>${count(estimate.datePairs)}</strong></li>
+      <li><span>Maximum secondary searches</span><strong>${count(estimate.maxSecondarySearches)}</strong></li>
+    </ul>`
+      : empty("Select an active watch to estimate its workload."),
+    estimate && state.demo ? '<button class="primary" data-simulate>Run demo sweep</button>' : "",
+  );
+}
+
+function overview() {
+  const prices = state.prices;
+  const watch = state.watch;
+  const best = prices?.deals[0];
+  const headingText = watch
+    ? `${name(watch)} · ${route(watch.discoveryAirport, watch.destination)} · ${watch.minNights}–${watch.maxNights} nights`
+    : "Calendar-first discovery and exact-date comparisons";
+  return (
+    heading("Flight overview", headingText, `${watchPicker()}<button class="primary" data-new>Add watch</button>`) +
+    `<div class="metrics">
+      ${metric("Lowest discovered fare", best ? money(best.fare, watch.currency) : "—", best ? `Indicative${best.synthetic ? " · Synthetic" : ""}` : "No qualifying price")}
+      ${metric("Matching deals", count(prices?.deals.length ?? 0), "Visible calendar window")}
+      ${metric("Pending jobs", count(state.pending), "Discovery and verification")}
+      ${metric("Providers observed", count(state.providers.length), `${state.providers.filter(cooldown).length} in cooldown`)}
+    </div>
+    <div class="grid"><div class="stack">${heatmap(state)}${comparisons()}${recent()}</div>
+    <div class="stack">${priceHistory(state)}${deals()}${health()}${queue(true)}${workload()}</div></div>`
+  );
+}
+
+function watchlist() {
+  return (
+    heading(
+      "Destination watchlist",
+      "Manage routes, trip windows and price thresholds.",
+      '<button class="primary" data-new>Add watch</button>',
+    ) +
+    (state.watches.length
+      ? `<div class="watch-grid">${state.watches
+          .map(
+            (watch) => `<article class="watch-card">
+      <div class="badges">${tag(watch.archived ? "archived" : "active")}</div><h2>${name(watch)}</h2>
+      <p>${route(watch.discoveryAirport, watch.destination)} · ${watch.minNights}–${watch.maxNights} nights · ${watch.bookingHorizonDays}-day horizon</p>
+      <p>${escape(watch.secondaryAirports.join(", ") || "No secondary airports")}</p>
+      <p>${escape(summarizeThreshold(watch.discoveryThresholds, watch.currency))}</p>
+      <div class="actions"><button data-watch="${escape(watch.id)}">Open</button><button data-edit="${escape(watch.id)}">Edit</button>
+      <button data-archive="${escape(watch.id)}" data-archived="${watch.archived}">${watch.archived ? "Restore" : "Archive"}</button></div>
+    </article>`,
+          )
+          .join("")}</div>`
+      : empty("Add your first destination watch."))
+  );
+}
+
+function alerts() {
+  return (
+    heading("Alerts", "Verified fare alerts recorded by the local watch worker.") +
+    `<div class="grid"><div>${panel(
+      "Alert history",
+      "",
+      state.alerts.length
+        ? `<div class="scroll"><table>
+      <thead><tr><th>Route</th><th>Trip dates</th><th>Price status</th><th class="num">Group fare</th></tr></thead>
+      <tbody>${state.alerts
+        .map(
+          (row) => `<tr><td><strong>${route(row.request.origin, row.request.destination)}</strong>
+      <small>${dateLabel(row.atMs)} · ${escape(row.watchId)}</small></td>
+      <td>${dateLabel(row.request.departureDate)} to ${dateLabel(row.request.returnDate)}</td><td>${labels(row, "verified")}</td>
+      <td class="num">${money(row.groupFareMinor, row.request.currency)}</td></tr>`,
+        )
+        .join("")}</tbody></table></div>`
+        : empty("No alerts recorded."),
+    )}</div><div>${notificationPanel()}</div></div>`
+  );
+}
+
+function notificationPanel() {
+  return panel(
+    "Notifications",
+    "Desktop notifications require permission and an open dashboard. Alert history is always retained.",
+    `<form class="form" id="notifications-form"><label>Delivery<select name="channel">
+    ${[
+      ["in-app", "In-app"],
+      ["desktop", "Desktop while open"],
+      ["off", "Off"],
+    ]
+      .map(
+        ([value, title]) =>
+          `<option value="${value}" ${state.notifications.channel === value ? "selected" : ""}>${title}</option>`,
+      )
+      .join("")}
+    </select></label><div class="actions"><button class="primary" type="submit">Save notifications</button></div></form>`,
+  );
+}
+
+function settings() {
+  const rows = state.costs
+    .map(
+      (row) => `<tr><td>${escape(row.airport)} · ${escape(row.currency)}</td>
+    <td class="num">${row.roundTripMiles} mi</td><td class="num">${row.milesPerGallon} mpg</td>
+    <td class="num">${money(row.fuelPricePerGallonMinor, row.currency, false)}</td>
+    <td class="num">${money(row.parkingPerDayMinor, row.currency, false)}</td>
+    <td><button class="link" data-cost="${row.airport}/${row.currency}">Edit</button></td></tr>`,
+    )
+    .join("");
+  return (
+    heading("Settings", "Airport travel costs, notifications and appearance.") +
+    `<div class="grid"><div class="stack">${panel(
+      "Airport cost settings",
+      "Fuel is based on round-trip driving. Parking includes each calendar day of the trip.",
+      rows
+        ? `<div class="scroll"><table><thead><tr><th>Airport</th><th class="num">Distance</th><th class="num">Efficiency</th>
+      <th class="num">Fuel / gal</th><th class="num">Parking / day</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : empty("Add a cost setting to include that airport in total-cost rankings."),
+    )}
+      ${panel(activeCost ? "Edit airport cost" : "Add airport cost", "", costForm(activeCost), activeCost ? "<button data-new-cost>New cost</button>" : "")}</div>
+      <div class="stack">${notificationPanel()}${panel("Appearance", "", "<button data-theme-toggle>Switch color mode</button>")}</div></div>`
+  );
+}
+
+function view() {
+  const hash = location.hash.slice(1);
+  return Object.hasOwn(pages, hash) ? hash : "overview";
+}
+
+function repaintChart() {
+  const canvas = document.querySelector("#history-chart");
+  if (canvas && state?.prices?.history.length) drawChart(canvas, state);
+}
+
+function render() {
+  const page = view();
+  document.querySelector("#breadcrumb").textContent = pages[page];
+  document.querySelector("#mode").textContent = state.demo ? "Offline demo" : "Local workspace";
+  for (const link of document.querySelectorAll("nav a")) {
+    if (link.hash === `#${page}`) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  const scroller = content.querySelector(".heat-scroll");
+  const scrollLeft = scroller?.scrollLeft ?? 0;
+  const views = {
+    overview,
+    watches: watchlist,
+    alerts,
+    settings,
+    calendar: () =>
+      heading("Fare calendar", "Indicative round-trip airfare by departure date and trip duration.", watchPicker()) +
+      `<div class="stack">${heatmap(state, true)}<div class="grid"><div>${comparisons()}</div><div>${priceHistory(state)}</div></div></div>`,
+    queue: () =>
+      heading("Search queue", "Inspect pending work and provider cooldowns.", watchPicker()) +
+      `<div class="grid"><div>${queue()}</div><div class="stack">${workload()}${health()}</div></div>`,
+  };
+  content.innerHTML = views[page]();
+  const newScroller = content.querySelector(".heat-scroll");
+  if (newScroller) newScroller.scrollLeft = scrollLeft;
+  repaintChart();
+}
+
+function selectWatch(id) {
+  watchId = id;
+  pair = undefined;
+  from = undefined;
+  return load();
+}
+function openEditor(watch) {
+  dialog.innerHTML = watchEditor(watch);
+  dialog.showModal();
+}
+
+function deliverDesktop(alerts) {
+  if (state.notifications.channel !== "desktop" || !("Notification" in window) || Notification.permission !== "granted")
+    return;
+  for (const alert of alerts) {
+    new Notification(alert.synthetic ? "Fare Atlas demo alert" : "Fare Atlas alert", {
+      body: `${alert.request.origin} to ${alert.request.destination} · ${money(alert.groupFareMinor, alert.request.currency)}`,
+    });
+  }
+}
+
+async function simulate(button) {
+  const lastAlertId = Math.max(0, ...state.alerts.map((alert) => alert.id));
+  button.disabled = true;
+  try {
+    const result = await api("/api/simulate", { watchId, maxJobs: 12 });
+    await load();
+    const newAlerts = state.alerts.filter((alert) => alert.id > lastAlertId);
+    deliverDesktop(newAlerts);
+    notify(
+      `Demo sweep processed ${result.processed} jobs · ${result.stopped}${
+        state.notifications.channel !== "off" && newAlerts.length ? ` · ${newAlerts.length} new alerts` : ""
+      }`,
+    );
+  } finally {
+    button.disabled = false;
+  }
+}
+
+document.addEventListener("click", async (event) => {
+  const button = event.target.closest("button");
+  if (!button) return;
+  if (button.id === "refresh") {
+    await load(true);
+    return;
+  }
+  if (!state) return;
+  const { dataset } = button;
+  try {
+    if ("new" in dataset) openEditor();
+    else if ("close" in dataset) dialog.close();
+    else if (dataset.edit) openEditor(state.watches.find((watch) => watch.id === dataset.edit));
+    else if (dataset.watch) {
+      location.hash = "overview";
+      await selectWatch(dataset.watch);
+    } else if (dataset.archive) {
+      await api("/api/archive", { watchId: dataset.archive, archived: dataset.archived !== "true" });
+      await selectWatch(undefined);
+      notify(dataset.archived === "true" ? "Watch restored." : "Watch archived.");
+    } else if ("estimate" in dataset) {
+      const form = dialog.querySelector("form");
+      if (!form.reportValidity()) return;
+      const e = await api("/api/estimate", readWatch(form));
+      dialog.querySelector("#estimate-result").textContent =
+        `${count(e.calendarSearches)} calendar searches · ${count(e.datePairs)} date pairs · up to ${count(e.maxSecondarySearches)} secondary searches`;
+    } else if ("simulate" in dataset) await simulate(button);
+    else if (dataset.pair) {
+      pair = dataset.pair.split("/");
+      await load();
+    } else if (dataset.window) {
+      from = offset(state.from, Number(dataset.window));
+      pair = undefined;
+      await load();
+    } else if (dataset.cost) {
+      activeCost = state.costs.find((row) => `${row.airport}/${row.currency}` === dataset.cost);
+      render();
+      document.querySelector("#cost-form input")?.focus();
+    } else if ("newCost" in dataset) {
+      activeCost = undefined;
+      render();
+    } else if ("themeToggle" in dataset) {
+      theme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+      repaintChart();
+    }
+  } catch (error) {
+    const message = dialog.open ? dialog.querySelector("#estimate-result") : null;
+    if (message) message.textContent = error.message;
+    else notify(error.message);
+  }
+});
+
+document.addEventListener("change", (event) => {
+  if (event.target.id === "watch-picker") void selectWatch(event.target.value);
+  if (event.target.id === "start" && event.target.value) {
+    from = event.target.value;
+    pair = undefined;
+    void load();
+  }
+});
+
+document.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    if (form.id === "watch-form") {
+      const draft = readWatch(form);
+      if (!form.elements.namedItem("id") && state.watches.some((watch) => watch.id === draft.id))
+        throw Error("This route already has a watch. Edit or restore it from the watchlist.");
+      const saved = await api("/api/watch", draft);
+      dialog.close();
+      await selectWatch(saved.id);
+      notify("Watch saved.");
+    } else if (form.id === "cost-form") {
+      await api("/api/cost", readCost(form));
+      activeCost = undefined;
+      await load();
+      notify("Airport costs saved.");
+    } else if (form.id === "notifications-form") {
+      const channel = new FormData(form).get("channel");
+      if (
+        channel === "desktop" &&
+        (!("Notification" in window) || (await Notification.requestPermission()) !== "granted")
+      )
+        throw Error("Desktop notifications are unavailable or permission was declined.");
+      await api("/api/notifications", { channel });
+      await load();
+      notify("Notification settings saved.");
+    }
+  } catch (error) {
+    const message = dialog.open ? dialog.querySelector("#estimate-result") : null;
+    if (message) message.textContent = error.message;
+    else notify(error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+window.addEventListener("hashchange", () => {
+  if (state) render();
+});
+window.addEventListener("resize", repaintChart);
+void load();

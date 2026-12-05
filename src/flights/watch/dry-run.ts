@@ -18,25 +18,26 @@ export async function runCalendarDryRun(
     calendar: readonly CalendarResponse[];
     flights: readonly FlightSearchResponse[];
     maxJobs: number;
+    watchId?: string;
     signal?: AbortSignal;
   },
 ) {
   const maxJobs = wholeAmount.parse(options.maxJobs);
-  const signal = options.signal;
+  const { signal, watchId } = options;
   const calendar = { ...syntheticCalendarProvider(options.calendar), id: DRY_RUN_PROVIDER };
   const flights = { ...syntheticFlightProvider(options.flights), id: DRY_RUN_PROVIDER };
   const result = { queuedAtStart: 0, recovered: 0, processed: 0 };
   const lock = await store.claimProvider("calendar-watch-worker");
   if (!lock) return { ...result, stopped: "busy" as const };
   try {
-    result.recovered = store.watches.recoverInterrupted();
-    result.queuedAtStart = store.watches.queuedCount();
+    result.recovered = store.watches.recoverInterrupted(watchId);
+    result.queuedAtStart = store.watches.queuedCount(watchId);
     for (; result.processed < maxJobs; ) {
       if (signal?.aborted) return { ...result, stopped: "cancelled" as const };
       const timing = store.providerTiming(DRY_RUN_PROVIDER);
       if (timing.cooldownUntilMs !== null && timing.cooldownUntilMs > Date.now())
         return { ...result, stopped: "cooldown" as const, cooldownUntilMs: timing.cooldownUntilMs };
-      const job = store.watches.claimNext();
+      const job = store.watches.claimNext(watchId);
       if (!job) break;
       if (job.kind === "discovery") {
         const { request } = job;
@@ -120,7 +121,7 @@ export async function runCalendarDryRun(
         release();
       }
     }
-    return { ...result, stopped: store.watches.queuedCount() ? ("budget" as const) : ("completed" as const) };
+    return { ...result, stopped: store.watches.queuedCount(watchId) ? ("budget" as const) : ("completed" as const) };
   } finally {
     lock();
   }

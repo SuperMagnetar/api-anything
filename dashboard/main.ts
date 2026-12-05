@@ -1,0 +1,40 @@
+import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { dashboardServer } from "./server.js";
+import { DashboardState } from "./state.js";
+
+const { values } = parseArgs({
+  options: { demo: { type: "boolean" }, db: { type: "string" }, port: { type: "string", default: "8788" } },
+});
+const port = Number(values.port);
+if (Boolean(values.demo) === Boolean(values.db) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+  console.error("Usage: npm run dashboard -- (--demo | --db PATH) [--port 8788]");
+  process.exit(2);
+}
+
+const temporary = values.demo ? mkdtempSync(join(tmpdir(), "airfare-dashboard-")) : undefined;
+try {
+  const file = temporary ? join(temporary, "demo.sqlite") : resolve(values.db!);
+  if (!temporary && !statSync(file).isFile()) throw Error("Select an existing FlightStore SQLite file.");
+  const state = new DashboardState(file, Boolean(temporary));
+  const server = dashboardServer(state);
+  const close = () =>
+    server.close(() => {
+      state.close();
+      if (temporary) rmSync(temporary, { recursive: true, force: true });
+    });
+  process.once("SIGINT", close);
+  process.once("SIGTERM", close);
+  server.once("error", (error) => {
+    console.error(error.message);
+    close();
+    process.exitCode = 1;
+  });
+  server.listen(port, "127.0.0.1", () => console.log(`Fare Atlas at http://127.0.0.1:${port}`));
+} catch {
+  if (temporary) rmSync(temporary, { recursive: true, force: true });
+  console.error("Could not open the dashboard database.");
+  process.exitCode = 1;
+}
