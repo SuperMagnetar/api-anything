@@ -15,7 +15,7 @@ const googleRow = z.object({
   durationMinutes: z.number().int().nonnegative().optional(),
 });
 
-function googleFailure(result: CallResult): FlightSearchResponse {
+export function guardedReadFailure(result: CallResult): Exclude<FlightSearchResponse, { status: "success" | "empty" }> {
   if (result.class === "rate") {
     const wait = result.retryAfterMs;
     return wait !== undefined && Number.isSafeInteger(wait) && wait >= 0
@@ -56,7 +56,7 @@ export function googleFlightsProvider(
       );
       // The core call has its own deadline and cooldown. Discard a cancelled observation once it settles.
       if (signal?.aborted) return { status: "cancelled" };
-      if (!result.ok) return googleFailure(result);
+      if (!result.ok) return guardedReadFailure(result);
       const parsed = z.array(googleRow).safeParse(result.data);
       if (result.truncated || !parsed.success) return { status: "transient-failure", reason: "invalid-response" };
       if (!parsed.data.length) return { status: "empty" };

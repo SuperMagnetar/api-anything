@@ -2,15 +2,30 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { authorizedCalendarProvider } from "../src/flights/index.js";
 import { dashboardServer } from "./server.js";
 import { DashboardState } from "./state.js";
 
 const { values } = parseArgs({
-  options: { demo: { type: "boolean" }, db: { type: "string" }, port: { type: "string", default: "8788" } },
+  options: {
+    demo: { type: "boolean" },
+    db: { type: "string" },
+    port: { type: "string", default: "8788" },
+    "authorized-calendar-site": { type: "string" },
+  },
 });
 const port = Number(values.port);
-if ((!values.demo && !values.db) || !Number.isInteger(port) || port < 1 || port > 65_535) {
-  console.error("Usage: npm run dashboard -- --demo [--db PATH] | --db PATH [--port 8788]");
+const calendarSite = values["authorized-calendar-site"];
+if (
+  (values.demo && calendarSite) ||
+  (!values.demo && !values.db) ||
+  !Number.isInteger(port) ||
+  port < 1 ||
+  port > 65_535
+) {
+  console.error(
+    "Usage: npm run dashboard -- --demo [--db PATH] | --db PATH [--port 8788] [--authorized-calendar-site SITE]",
+  );
   process.exit(2);
 }
 
@@ -18,8 +33,9 @@ const temporary = values.demo && !values.db ? mkdtempSync(join(tmpdir(), "airfar
 try {
   const file = temporary ? join(temporary, "demo.sqlite") : resolve(values.db!);
   if (!temporary && !statSync(file).isFile()) throw Error("Select an existing FlightStore SQLite file.");
+  const calendarProvider = calendarSite ? authorizedCalendarProvider(calendarSite) : undefined;
   const state = new DashboardState(file, Boolean(values.demo), Date.now, Boolean(temporary));
-  const server = dashboardServer(state);
+  const server = dashboardServer(state, calendarProvider);
   const close = () =>
     server.close(() => {
       state.close();

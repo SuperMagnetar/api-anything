@@ -244,7 +244,11 @@ function workload() {
       <li><span>Maximum secondary searches</span><strong>${count(estimate.maxSecondarySearches)}</strong></li>
     </ul>`
       : empty("Select an active watch to estimate its workload."),
-    estimate && state.demo ? '<button class="primary" data-simulate>Run demo sweep</button>' : "",
+    estimate && state.demo
+      ? '<button class="primary" data-simulate>Run demo sweep</button>'
+      : estimate?.requests.length && state.manualCalendarAvailable
+        ? '<button class="primary" data-manual-calendar>Manual calendar search</button>'
+        : "",
   );
 }
 
@@ -408,6 +412,30 @@ function openEditor(watch) {
   dialog.showModal();
 }
 
+function openManualCalendar() {
+  const requests = state.workload.requests;
+  dialog.innerHTML = `<div class="panel-head"><div><h2 id="editor-title">Manual calendar search</h2>
+    <p>${route(state.watch.discoveryAirport, state.watch.destination)} · ${state.watch.adults} adult · ${escape(state.watch.cabin)} · ${escape(state.watch.currency)}</p>
+    </div><button class="quiet" type="button" data-close>Close</button></div>
+    <form class="form" id="manual-calendar-form"><label>Calendar window<select name="window">
+      ${requests
+        .map(
+          (request, index) =>
+            `<option value="${index}">${
+              request.mode === "fixed-duration"
+                ? `${dateLabel(request.departure.from)}–${dateLabel(request.departure.through)} departures · ${request.nights} nights`
+                : `${dateLabel(request.departureDate)} departure · ${dateLabel(request.returning.from)}–${dateLabel(request.returning.through)} returns`
+            }</option>`,
+        )
+        .join("")}
+    </select></label><div class="actions"><button class="primary" type="submit">Search one window</button></div>
+    <p id="estimate-result" class="muted" role="status"></p></form>`;
+  const form = dialog.querySelector("form");
+  form.dataset.watchId = state.watch.id;
+  form.dataset.windows = JSON.stringify(requests);
+  dialog.showModal();
+}
+
 function deliverDesktop(alerts) {
   if (state.notifications.channel !== "desktop" || !("Notification" in window) || Notification.permission !== "granted")
     return;
@@ -471,6 +499,7 @@ document.addEventListener("click", async (event) => {
       dialog.querySelector("#estimate-result").textContent =
         `${count(e.calendarSearches)} calendar searches · ${count(e.datePairs)} date pairs · up to ${count(e.maxSecondarySearches)} secondary searches`;
     } else if ("simulate" in dataset) await simulate(button);
+    else if ("manualCalendar" in dataset) openManualCalendar();
     else if (dataset.pair) {
       pair = dataset.pair.split("/");
       await load();
@@ -519,6 +548,21 @@ document.addEventListener("submit", async (event) => {
       dialog.close();
       await selectWatch(saved.id);
       notify("Watch saved.");
+    } else if (form.id === "manual-calendar-form") {
+      const index = Number(new FormData(form).get("window"));
+      const window = JSON.parse(form.dataset.windows)[index];
+      const result = await api("/api/calendar/search", { watchId: form.dataset.watchId, window });
+      const status = (result.status ?? result.stopped).replaceAll("-", " ");
+      const message = [
+        status,
+        result.reason?.replaceAll("-", " "),
+        `${result.quoteCount} prices`,
+        result.cooldownUntilMs ? `Cooldown until ${new Date(result.cooldownUntilMs).toLocaleString()}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      dialog.querySelector("#estimate-result").textContent = message;
+      await load();
     } else if (form.id === "watch-import-form") {
       const { added, skipped } = await api("/api/watch/import", { codes: new FormData(form).get("codes") });
       dialog.close();

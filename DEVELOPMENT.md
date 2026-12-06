@@ -537,24 +537,74 @@ compare live prices only to live prices from the same provider. Captured and sim
 prices can still be displayed and have their own histories. Unverified rows can meet an
 absolute price target but cannot serve as a historical discount baseline.
 
-### Live manual calendar search status
+### Manual calendar provider
 
-The round-trip calendar parser has offline validation against the sanitized pricing
-extracted from the supplied captures. Fare Atlas currently runs only synthetic sweeps.
-The existing `googleFlightsProvider()` connects to the installed read-only exact-date
-`google-flights-live/roundtrip-all` operation. It cannot search the calendar. The bundled
-`priceCalendar` operation is one-way and does not supply round-trip prices for these watches.
+The round-trip parser was validated offline against two local HARs. The pricing endpoint
+in the captures is the Google Flights frontend’s internal `GetCalendarPicker` POST. It
+is distinct from the existing `googleFlightsProvider()` exact-date `roundtrip-all`
+operation and from the bundled one-way `priceCalendar` recipe. The HARs do not establish
+permission to replay the internal RPC. Google’s published crawler instructions disallow
+automated access to `/travel/flights/search`. Use the normal consumer UI for a human-run
+Google Flights search and process an exported HAR offline as captured data. Fare Atlas’s
+manual network action is for an independently authorized service. No Google calendar
+request was sent for this integration. [Google Terms of Service](https://policies.google.com/terms?hl=en-US)
+[Google machine-readable access instructions](https://www.google.com/robots.txt)
 
-A real manual round-trip calendar search needs a read-only calendar operation and a
-`CalendarProvider` adapter through the normal API Anything call path. The adapter must
-map the supported calendar request arguments, expose only normalized prices and classified
-failures, and tag successful live observations explicitly. Verify the supported party
-and currency semantics on an explicitly authorized, bounded manual request. Keep core
-site pacing, provider cooldowns, request deadlines and access classifications. Stop on
-a rate limit or access restriction. Automated live scheduling and UI execution remain disabled.
+The local audit found a mirrored outbound and inbound airport pair at
+`decodedFReq[1][13]`, with each leg's endpoint identifier at
+`leg[side][0][0][0][0]`. The smaller capture uses a geographic entity on one side and
+the larger capture uses airport identifiers. The passenger vector at `[1][6]` is
+`[1,0,0,0]`. The captures used the economy setting, with `[1][5] = 1`; no other cabin
+or passenger vector was observed. Currency is supplied from the attested search
+settings. The RPC URL did not carry a `curr` query value. Date slots are the inclusive
+departure range at `[2]`, optional inclusive return range at `[3]`, and equal integer
+duration bounds at `[4]` for fixed-duration searches.
 
-Run the focused regressions with:
+#### Authorized service contract
+
+A local operator can configure an independently authorized HTTPS calendar service with
+an installed, user-owned, read-only JSON operation named `roundtrip-calendar`. It uses
+this argument contract:
+
+| Mode | Arguments |
+| --- | --- |
+| Both | `origin`, `destination` (IATA airport codes), `adults: 1`, `cabin: "economy"`, `currency: "USD"`, and `mode` |
+| `fixed-duration` | `departureFrom`, `departureThrough` (inclusive ISO dates) and `nights` (one integer from 10 to 15) |
+| `flexible-return` | `departureFrom` and `departureThrough` set to the same selected departure date, plus `returnFrom` and `returnThrough` (inclusive ISO dates) |
+
+The operation must declare each applicable parameter. Mode-specific parameters can
+be optional and omitted or left as null placeholders in its own request template.
+The approved service supplies a JSON envelope with `source: "live"`, a numeric
+`status`, and a `body` string in the validated calendar framing. Its optional
+`retryAfter` is an HTTP Retry-After value and optional `truncated` flags a partial body.
+Only responses to the authorized service's current search may claim live provenance.
+Use the offline importer for saved responses.
+
+Configure the dashboard with `--db PATH --authorized-calendar-site SITE`. In
+**Search queue → Manual calendar search**, select one window from the active watch's
+current workload and explicitly submit it. The adapter uses the existing execution
+path in call-only mode with writes disabled, tier 1 only, a 12-second transport deadline,
+and a one-send guard. The request goes only to the authorized operation's HTTPS origin.
+The action uses the existing site pacing, site budget, provider lock and persisted
+cooldowns. It stops on a rate limit or access restriction. Rate responses persist
+their retry interval; an access restriction sets a ten-minute provider cooldown.
+The dashboard displays normalized outcomes and stores only normalized observations.
+No follow-up jobs or timer are created. Demo and unconfigured instances cannot use
+the manual network action.
+
+Each action covers up to 61 inclusive dates for one duration or one fixed departure.
+The captures demonstrated 10–15-night fixed durations and one 30-date flexible-return
+window. They do not establish equal coverage for every airport, fare availability on
+every date, currency conversion, different cabins, or how multi-passenger prices are
+aggregated. Before a real request, confirm the authorized upstream service and its
+envelope/parameter contract, then validate one small window explicitly. The advertised
+coverage is a request limit and the returned fares remain indicative.
+
+The offline integration test uses the real core call path with a stub transport and
+sanitized captured price rows. It checks both request modes, complete and partial
+responses, one-send redirect protection, access classification, and cooldowns across
+database reopen:
 
 ```sh
-xvfb-run -a node --import tsx --test test/calendar-flights.test.ts test/calendar-watch.test.ts test/flight-dashboard.test.ts test/flights.test.ts test/flight-orchestration.test.ts
+xvfb-run -a node --import tsx --test test/manual-calendar.test.ts test/calendar-flights.test.ts test/calendar-watch.test.ts test/flight-dashboard.test.ts test/flights.test.ts test/flight-orchestration.test.ts
 ```

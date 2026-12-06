@@ -5,6 +5,7 @@ export {
   planCalendarSearches,
 } from "./calendar/discover.js";
 export { importCalendarHar, inspectCalendarHar } from "./calendar/har.js";
+export { runManualCalendarSearch } from "./calendar/manual.js";
 export {
   CALENDAR_WINDOW_DAYS,
   type CalendarProvider,
@@ -17,6 +18,7 @@ export {
   syntheticCalendarProvider,
 } from "./calendar/model.js";
 export { parseCalendarResponse } from "./calendar/parser.js";
+export { authorizedCalendarProvider } from "./calendar/provider.js";
 export type { CalendarObservation, CalendarPriceObservation } from "./calendar/storage.js";
 export { type FlightCostInput, flightCosts } from "./costs.js";
 export {

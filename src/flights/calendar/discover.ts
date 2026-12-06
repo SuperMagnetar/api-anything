@@ -187,7 +187,14 @@ export async function discoverCalendarDeals(
           ),
         };
       if (signal?.aborted) return { ...result, stopped: "cancelled" };
-      if (response.status === "unavailable") return { ...result, stopped: "unavailable" };
+      if (response.status === "unavailable") {
+        const until = store.providerTiming(provider.id).cooldownUntilMs;
+        return {
+          ...result,
+          stopped: "unavailable",
+          ...(until && until > observation.checkedAtMs ? { cooldownUntilMs: until } : {}),
+        };
+      }
       if (response.status !== "complete") continue;
       for (const quote of response.quotes) {
         const previous =

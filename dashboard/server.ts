@@ -1,7 +1,13 @@
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { z } from "zod";
-import { calendarWatchSchema, watchWorkload } from "../src/flights/index.js";
+import {
+  type CalendarProvider,
+  calendarRequestSchema,
+  calendarWatchSchema,
+  runManualCalendarSearch,
+  watchWorkload,
+} from "../src/flights/index.js";
 import { simulate } from "./demo.js";
 import { dateSchema, day, duration, watchIdSchema } from "./model.js";
 import type { DashboardState } from "./state.js";
@@ -13,6 +19,7 @@ const staticFiles = new Map([
   ["/charts.js", ["charts.js", "text/javascript; charset=utf-8"]],
   ["/forms.js", ["forms.js", "text/javascript; charset=utf-8"]],
 ]);
+const manualSchema = z.object({ watchId: watchIdSchema, window: calendarRequestSchema });
 const sweepSchema = z.object({ watchId: watchIdSchema, maxJobs: z.number().int().min(1).max(32) });
 const enabledSchema = z.object({ watchId: watchIdSchema, enabled: z.boolean() });
 const archiveSchema = z.object({ watchId: watchIdSchema, archived: z.boolean() });
@@ -55,7 +62,8 @@ function json(response: ServerResponse, data: unknown, status = 200) {
   response.end(JSON.stringify(data));
 }
 
-export function dashboardServer(state: DashboardState) {
+export function dashboardServer(state: DashboardState, calendarProvider?: CalendarProvider) {
+  const manualProvider = state.demo ? undefined : calendarProvider;
   let running = false;
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
@@ -96,7 +104,7 @@ export function dashboardServer(state: DashboardState) {
           const returnDate = url.searchParams.get("return");
           const selected =
             departureDate || returnDate ? selectionSchema.parse({ departureDate, returnDate }) : undefined;
-          json(response, state.snapshot(watch, from, selected));
+          json(response, { ...state.snapshot(watch, from, selected), manualCalendarAvailable: !!manualProvider });
           return;
         }
       }
@@ -132,6 +140,33 @@ export function dashboardServer(state: DashboardState) {
           case "/api/notifications":
             json(response, state.saveNotifications(await body(request)));
             return;
+          case "/api/calendar/search": {
+            if (!manualProvider)
+              throw new RequestError(403, "An authorized manual calendar provider is not configured.");
+            const { watchId, window } = manualSchema.parse(await body(request));
+            const watch = state.watches().find((row) => row.id === watchId && row.enabled && !row.archived);
+            if (!watch) throw new RequestError(404, "Active watch not found.");
+            const requested = JSON.stringify(window);
+            const windows = watchWorkload(watch, day(state.clock())).requests;
+            if (!windows.some((item) => JSON.stringify(calendarRequestSchema.parse(item)) === requested))
+              throw new RequestError(400, "Choose a window from the current watch workload.");
+            const run = await runManualCalendarSearch(
+              state.store,
+              manualProvider,
+              watch,
+              window,
+              AbortSignal.timeout(15_000),
+            );
+            const observation = run.attempts[0]?.observation;
+            json(response, {
+              stopped: run.stopped,
+              cooldownUntilMs: run.cooldownUntilMs,
+              status: observation?.response.status,
+              reason: observation && "reason" in observation.response ? observation.response.reason : undefined,
+              quoteCount: observation && "quotes" in observation.response ? observation.response.quotes.length : 0,
+            });
+            return;
+          }
           case "/api/simulate": {
             if (!state.demo) throw new RequestError(403, "Simulation is available in demo mode.");
             const { watchId, maxJobs } = sweepSchema.parse(await body(request));

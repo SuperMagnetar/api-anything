@@ -13,6 +13,7 @@ import {
 } from "./model.js";
 
 type CalendarMarket = Pick<CalendarRequest, "origin" | "destination" | "adults" | "currency" | "cabin">;
+const ACCESS_COOLDOWN_MS = 600_000;
 const marketKey = ({ origin, destination, adults, currency, cabin }: CalendarMarket) =>
   JSON.stringify([origin, destination, adults, currency, cabin]);
 
@@ -97,6 +98,7 @@ export class CalendarHistory {
     const request = calendarRequestSchema.parse(input);
     const id = providerIdSchema.parse(provider);
     const response = normalizeCalendarResponse(request, outcome);
+    const provenance = calendarSource(id, source);
     const db = this.db;
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -114,7 +116,7 @@ export class CalendarHistory {
           response.status,
           "reason" in response ? response.reason : null,
           response.status === "rate-limited" ? (response.retryAfterMs ?? null) : null,
-          calendarSource(id, source),
+          provenance,
         );
       const runId = Number(run.lastInsertRowid);
       if ("quotes" in response) {
@@ -124,6 +126,8 @@ export class CalendarHistory {
       }
       if (response.status === "rate-limited")
         recordProviderCooldown(db, id, checkedAtMs, response.retryAfterMs ?? wholeAmount.parse(defaultCooldownMs));
+      if (provenance === "live" && response.status === "unavailable" && response.reason === "access-required")
+        recordProviderCooldown(db, id, checkedAtMs, ACCESS_COOLDOWN_MS);
       db.exec("COMMIT");
       return { id: runId, checkedAtMs, elapsedMs, response };
     } catch (error) {
