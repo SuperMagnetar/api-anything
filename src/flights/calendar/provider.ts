@@ -2,7 +2,7 @@ import { z } from "zod";
 import { call } from "../../execute.js";
 import { siteFetch } from "../../proxy.js";
 import { loadSite } from "../../store.js";
-import { providerIdSchema } from "../model.js";
+import { providerIdSchema, wholeAmount } from "../model.js";
 import { guardedReadFailure } from "../providers.js";
 import {
   CALENDAR_WINDOW_DAYS,
@@ -23,6 +23,7 @@ const envelope = z.object({
   body: z.string(),
   retryAfter: z.string().max(80).optional(),
   truncated: z.boolean().optional(),
+  observedAtMs: wholeAmount.optional(),
 });
 
 export function calendarOperationArgs(request: CalendarRequest) {
@@ -111,14 +112,22 @@ export function authorizedCalendarProvider(
       }
       const data = envelope.safeParse(result.data);
       if (!data.success) return { status: "transient-failure", reason: "invalid-response" };
-      const { status, body, retryAfter, truncated } = data.data;
+      const { status, body, retryAfter, truncated, observedAtMs } = data.data;
       const parsed = parseCalendarResponse(request, {
         status,
         body,
         headers: retryAfter === undefined ? {} : { "retry-after": retryAfter },
         truncated: truncated || !!result.truncated,
       });
-      return signal?.aborted && parsed.status !== "rate-limited" ? cancelled : parsed;
+      if (signal?.aborted && parsed.status !== "rate-limited") return cancelled;
+      if (
+        observedAtMs !== undefined &&
+        (parsed.status === "complete" || parsed.status === "partial" || parsed.status === "empty")
+      ) {
+        if (observedAtMs > Date.now()) return { status: "transient-failure", reason: "invalid-response" };
+        return { ...parsed, observedAtMs };
+      }
+      return parsed;
     },
   };
 }

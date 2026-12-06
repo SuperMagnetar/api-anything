@@ -88,6 +88,7 @@ test("one manually chosen calendar window uses the guarded transport and persist
   let today = "2027-03-01";
   const state = new DashboardState(file, false, () => Date.parse(today));
   const sent: unknown[] = [];
+  const observedAtMs = Date.now() - 30 * 60_000;
   let mode: "complete" | "partial" | "rate" | "access" | "redirect" = "complete";
   const stub: typeof fetch = async (url, init) => {
     assert.equal(String(url), "https://calendar.example/roundtrip-calendar");
@@ -99,6 +100,7 @@ test("one manually chosen calendar window uses the guarded transport and persist
     return Response.json({
       source: "live",
       status: 200,
+      observedAtMs,
       body: fixtureBody(samples[mode === "complete" ? 0 : 2]!, mode === "complete"),
     });
   };
@@ -178,11 +180,12 @@ test("one manually chosen calendar window uses the guarded transport and persist
     returnFrom: null,
     returnThrough: null,
   });
-  assert.equal(
-    state.store.calendar.history(provider.id, fixed, { departureDate: "2027-03-21", returnDate: "2027-03-31" })[0]
-      ?.source,
-    "live",
-  );
+  const history = state.store.calendar.history(provider.id, fixed, {
+    departureDate: "2027-03-21",
+    returnDate: "2027-03-31",
+  });
+  assert.equal(history[0]?.source, "live");
+  assert.equal(history[0]?.checkedAtMs, observedAtMs);
   assert.deepEqual(state.store.watches.jobs(), []);
 
   today = "2027-09-01";

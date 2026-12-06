@@ -793,3 +793,41 @@ accepts private loopback fixture operations. Permitted live acquisition still
 requires a supported transport and provider validation before activation. Calendar
 and verification interfaces are separate from the dashboard so future route modes
 can add their own request models without changing the transport boundary.
+
+### Live pilot readiness
+
+A production source needs permission for automated fare lookups and local
+historical storage. It must disclose how old its quotes may be, distinguish
+unavailable dates from missing coverage, and have a sustainable no-cost
+allowance before scheduled monitoring can be enabled.
+
+The authorized HTTPS calendar envelope accepts optional `observedAtMs` as
+Unix milliseconds. A provider serving cached prices should supply the original
+observation time. Fare Atlas keeps it in SQLite for age and history and rejects
+future timestamps on priced or empty calendar results. The request time
+continues to drive pacing and cooldowns.
+
+Ignav documents a no-card pilot with a one-time free allowance and a separate
+exact-date round-trip endpoint. Its calendar accepts up to 31 departure dates
+per call, and its terms permit historical storage of returned prices. It may
+reuse a result for 30 minutes, with its original `observed_at`. It is a pilot
+candidate, since continuing use after the free allowance incurs charges.
+[Calendar contract](https://ignav.com/docs/cheapest-dates)
+[Freshness](https://ignav.com/docs/faq)
+[Pricing](https://ignav.com/pricing)
+[Terms](https://ignav.com/terms)
+
+The pilot requires an operator-owned, email-verified API account with no
+payment method. If the operator chooses it, configure the key server-side in
+an isolated runtime and map the provider's structured calendar JSON into the
+existing calendar provider interface. Use OKC–ZQN, one adult, economy, USD
+(US market), a 12-night stay and consistent baggage settings. Request
+April 1–30 and May 1–31, 2027 separately. Check return dates, coverage and
+provider timestamps before recording quotes. Use a single exact-date search
+on one priced pair to check the verification path. Keep these runs manual.
+[Account setup](https://ignav.com/docs/quickstart)
+
+This review made no live fare requests. Google Flights exact-date operations
+remain installed and the current dashboard still uses its offline fixture
+provider. The Ignav pilot would validate data flow, while recurring monitoring
+still requires a sustainable no-cost source or provider agreement.
