@@ -105,6 +105,7 @@ function calendar(
   from: string,
   now: number,
   through = offset(from, windowDays - 1),
+  showObservedDurations = false,
 ) {
   const market = JSON.stringify([watch.discoveryAirport, watch.destination, watch.adults, watch.currency, watch.cabin]);
   const rows = db
@@ -117,7 +118,8 @@ function calendar(
         ) AS rank
       FROM calendar_runs r JOIN calendar_prices p ON p.run_id = r.id
       WHERE market = ? AND departure_date BETWEEN ? AND ?
-        AND julianday(return_date) - julianday(departure_date) BETWEEN ? AND ?
+        AND (julianday(return_date) - julianday(departure_date) BETWEEN ? AND ?
+          OR (? AND r.source IN ('live', 'captured')))
         AND (? IS NULL OR departure_date = ?)
     )
     SELECT provider, source, departureDate, returnDate, checkedAtMs, fare, status,
@@ -137,6 +139,7 @@ function calendar(
       through,
       watch.minNights,
       watch.maxNights,
+      Number(showObservedDurations),
       watch.departureDate ?? null,
       watch.departureDate ?? null,
       market,
@@ -180,13 +183,22 @@ function flightMarkets(db: DatabaseSync, watch: CalendarWatch, dates: { departur
 
 function qualifyingDeals(watch: CalendarWatch, cells: ReturnType<typeof calendar>) {
   const thresholds = watchThresholds(watch, watch.discoveryThresholds);
+  const genuinePairs = new Set(cells.filter(genuinePrice).map(pricePair));
   return cells
     .filter(
       (row) =>
-        row.status === "complete" && !row.stale && meetsFareThreshold(row.fare, row.prior ?? undefined, thresholds),
+        row.nights >= watch.minNights &&
+        row.nights <= watch.maxNights &&
+        (genuinePrice(row) || !genuinePairs.has(pricePair(row))) &&
+        row.status === "complete" &&
+        !row.stale &&
+        meetsFareThreshold(row.fare, row.prior ?? undefined, thresholds),
     )
-    .sort((a, b) => a.fare - b.fare);
+    .sort((a, b) => Number(genuinePrice(b)) - Number(genuinePrice(a)) || a.fare - b.fare);
 }
+
+const genuinePrice = (row: Pick<PriceRow, "source">) => row.source === "live" || row.source === "captured";
+const pricePair = (row: Pick<PriceRow, "departureDate" | "returnDate">) => `${row.departureDate}/${row.returnDate}`;
 
 export function globalDeals(
   db: DatabaseSync,
@@ -227,9 +239,9 @@ export function watchPrices(
   now: number,
   selected?: { departureDate: string; returnDate: string },
 ) {
-  const cells = calendar(db, watch, from, now);
+  const cells = calendar(db, watch, from, now, undefined, true);
   const deals = qualifyingDeals(watch, cells);
-  const dates = selected ?? deals[0] ?? cells[0];
+  const dates = selected ?? deals.find(genuinePrice) ?? cells.find(genuinePrice) ?? deals[0] ?? cells[0];
   if (!dates) return { cells, deals, selection: null, comparisons: [], history: [] };
   const selection = { departureDate: dates.departureDate, returnDate: dates.returnDate };
   const request = {

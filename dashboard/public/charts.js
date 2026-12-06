@@ -16,10 +16,18 @@ export const money = (amount, currency, whole = true) => {
 export const dateLabel = (date) =>
   new Intl.DateTimeFormat("en", { month: "short", day: "numeric", timeZone: "UTC" }).format(new Date(date));
 export const tag = (value) => `<span class="tag ${escape(value)}">${escape(value.replaceAll("-", " "))}</span>`;
+export const sourceLabel = (row) =>
+  row.synthetic
+    ? "synthetic"
+    : row.source === "live"
+      ? "observed live"
+      : row.source === "captured"
+        ? "captured"
+        : row.source;
 export function labels(row, kind) {
   return `<span class="badges">${tag(kind)}${row.status === "partial" ? tag("partial") : ""}${
     row.stale ? tag("stale") : ""
-  }${row.synthetic ? tag("synthetic") : row.source === "captured" || row.source === "unverified" ? tag(row.source) : ""}</span>`;
+  }${sourceLabel(row) ? tag(sourceLabel(row)) : ""}</span>`;
 }
 
 const heat = ["#2b6a52", "#285847", "#274f43", "#28474a", "#2c414f", "#364354"];
@@ -34,10 +42,14 @@ export function heatmap(state, navigation = false) {
   const { watch, prices, from } = state;
   const rows = prices.cells;
   const best = new Map();
+  const quality = (cell) =>
+    Number(cell.source !== "live" && cell.source !== "captured") * 16 +
+    Number(cell.stale) * 4 +
+    Number(cell.status === "partial") * 2 +
+    Number(cell.synthetic);
   for (const row of rows) {
     const key = `${row.departureDate}/${row.nights}`;
     const current = best.get(key);
-    const quality = (cell) => Number(cell.stale) * 4 + Number(cell.status === "partial") * 2 + Number(cell.synthetic);
     if (!current || quality(row) < quality(current) || (quality(row) === quality(current) && row.fare < current.fare)) {
       best.set(key, row);
     }
@@ -55,37 +67,44 @@ export function heatmap(state, navigation = false) {
   const controls = navigation
     ? `<div class="controls"><button data-window="-28">Previous</button><input id="start" type="date" aria-label="Calendar start date" value="${escape(from)}"><button data-window="28">Next</button></div>`
     : '<a class="button" href="#calendar">Full calendar</a>';
-  const data = Array.from({ length: watch.maxNights - watch.minNights + 1 }, (_, index) => {
-    const nights = watch.minNights + index;
-    return `<tr><th scope="row">${nights}n</th>${cols
-      .map((date) => {
-        const cell = best.get(`${date}/${nights}`);
-        if (!cell) return '<td><span class="cell" aria-label="No quote">·</span></td>';
-        const tier = Math.round(((cell.fare - low) / Math.max(1, high - low)) * (heat.length - 1));
-        const selected = prices.selection?.departureDate === date && prices.selection?.returnDate === cell.returnDate;
-        const fare = money(cell.fare, watch.currency);
-        const title = [
-          dateLabel(date),
-          `${nights} nights`,
-          fare,
-          "indicative",
-          cell.status,
-          cell.source ?? cell.provider,
-          cell.stale ? "stale" : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        return `<td><button class="cell" style="--level:${heat[tier]};color:#f2f7f4" title="${escape(title)}"
+  const durations = [
+    ...new Set([
+      ...Array.from({ length: watch.maxNights - watch.minNights + 1 }, (_, index) => watch.minNights + index),
+      ...rows.map((row) => row.nights),
+    ]),
+  ].sort((a, b) => a - b);
+  const data = durations
+    .map((nights) => {
+      return `<tr><th scope="row">${nights}n</th>${cols
+        .map((date) => {
+          const cell = best.get(`${date}/${nights}`);
+          if (!cell) return '<td><span class="cell" aria-label="No quote">·</span></td>';
+          const tier = Math.round(((cell.fare - low) / Math.max(1, high - low)) * (heat.length - 1));
+          const selected = prices.selection?.departureDate === date && prices.selection?.returnDate === cell.returnDate;
+          const fare = money(cell.fare, watch.currency);
+          const title = [
+            dateLabel(date),
+            `${nights} nights`,
+            fare,
+            "indicative",
+            cell.status,
+            sourceLabel(cell) ?? cell.provider,
+            cell.stale ? "stale" : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return `<td><button class="cell" style="--level:${heat[tier]};color:#f2f7f4" title="${escape(title)}"
         aria-label="${escape(title)}" aria-pressed="${selected}" data-pair="${date}/${escape(cell.returnDate)}"
-        data-partial="${cell.status === "partial"}" data-stale="${cell.stale}" data-synthetic="${cell.synthetic}">${escape(fare)}</button></td>`;
-      })
-      .join("")}</tr>`;
-  }).join("");
+        data-partial="${cell.status === "partial"}" data-stale="${cell.stale}" data-source="${escape(cell.source)}">${escape(fare)}<small class="cell-source" aria-hidden="true">${cell.source === "live" ? "LIVE" : cell.source === "captured" ? "CAP" : cell.synthetic ? "SIM" : "?"}</small></button></td>`;
+        })
+        .join("")}</tr>`;
+    })
+    .join("");
   const key = rows.length
     ? `<div class="legend">Lower fare ${heat
         .map((color) => `<span class="swatch" style="--level:${color}"></span>`)
         .join("")} Higher fare
-    · Dashed: partial · Faded: stale · Dotted corner: synthetic</div>`
+    · LIVE: observed live · CAP: imported capture · SIM: synthetic · ?: unverified · Dashed: partial · Faded: stale</div>`
     : empty("No observed prices in this window.");
   const table = `<div class="scroll heat-scroll" tabindex="0" aria-label="Fare calendar by trip length"><table class="heat"><thead><tr><th scope="col">Nights</th>${header}</tr></thead><tbody>${data}</tbody></table></div>`;
   return panel(

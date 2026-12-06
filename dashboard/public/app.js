@@ -9,6 +9,7 @@ import {
   offset,
   panel,
   priceHistory,
+  sourceLabel,
   tag,
 } from "./charts.js";
 import { costForm, importEditor, readCost, readWatch, summarizeThreshold, watchEditor } from "./forms.js";
@@ -262,7 +263,7 @@ function overview() {
   return (
     heading("Flight overview", headingText, `${watchPicker()}<button class="primary" data-new>Add watch</button>`) +
     `<div class="metrics">
-      ${metric("Lowest discovered fare", best ? money(best.fare, watch.currency) : "—", best ? `Indicative${best.synthetic ? " · Synthetic" : ""}` : "No qualifying price")}
+      ${metric("Best qualifying fare", best ? money(best.fare, watch.currency) : "—", best ? ["Indicative", sourceLabel(best)].filter(Boolean).join(" · ") : "No qualifying price")}
       ${metric("Matching deals", count(state.globalDeals.reduce((total, row) => total + row.matches, 0)), "Across enabled destinations")}
       ${metric("Pending jobs", count(state.pending), "Discovery and verification")}
       ${metric("Providers observed", count(state.providers.length), `${state.providers.filter(cooldown).length} in cooldown`)}

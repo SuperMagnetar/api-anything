@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { heatmap } from "../dashboard/public/charts.js";
 import { DashboardState } from "../dashboard/state.ts";
 import { calendarFromBody, calendarRequestFromForm } from "../examples/passive-calendar.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
@@ -56,6 +57,23 @@ test("passive calendar preserves exact 12-night pairs, coverage and dashboard hi
     assert.ok(prices.cells.some((cell) => cell.source === "live" && cell.nights === 12 && cell.fare === 76_500));
     assert.equal(prices.history[0].checkedAtMs, capture.observedAtMs);
     assert.equal(prices.history[0].source, "live");
+    state.store.calendar.record(
+      "synthetic-demo",
+      request,
+      {
+        status: "complete",
+        quotes: [{ departureDate: "2027-04-25", returnDate: "2027-05-07", indicativeFareMinor: 100 }],
+      },
+      { source: "synthetic", checkedAtMs: capture.observedAtMs + 1000, elapsedMs: 1 },
+    );
+    const view = state.snapshot(watch.id, departure[0]);
+    const html = heatmap(view);
+    assert.match(html, /data-pair="2027-04-25\/2027-05-07"\s+[^>]+data-source="live">\$765/);
+    assert.ok(view.prices.deals.every((deal) => deal.source !== "synthetic"));
+    state.store.watches.save({ ...watch, minNights: 13, maxNights: 14 });
+    const outside = state.snapshot(watch.id, departure[0]);
+    assert.match(heatmap(outside), /scope="row">12n/);
+    assert.ok(outside.prices.deals.every((deal) => deal.nights >= 13));
   } finally {
     state.close();
     rmSync(dir, { recursive: true, force: true });

@@ -885,3 +885,11 @@ Focused offline check:
 ```sh
 node --import tsx --test test/passive-calendar.test.mjs test/native-calendar.test.ts test/calendar-flights.test.ts
 ```
+
+Fare Atlas shows genuine calendar rows within the selected date window even
+when the observed trip length falls outside the watch's configured range.
+The configured range still applies to deals and jobs. A genuine quote takes
+precedence over a simulated quote for the same pair, including when the genuine
+quote is partial or stale. Calendar cells carry visible LIVE, CAP or SIM labels
+for live observations, imported captures or simulations. History retains all
+sources as distinct series.

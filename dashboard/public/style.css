@@ -434,15 +434,9 @@ button.cell {
   color: var(--ink);
   background: var(--level, var(--accent-bg));
 }
-.cell[data-synthetic="true"]::after {
-  content: "";
-  width: 3px;
-  height: 3px;
-  background: #b3d1f7;
-  border-radius: 50%;
-  position: absolute;
-  right: 3px;
-  top: 3px;
+button.cell .cell-source {
+  font-size: 0.55rem;
+  line-height: 1;
 }
 .cell[data-partial="true"] {
   border-style: dashed;
