@@ -130,6 +130,17 @@ export function dashboardServer(state: DashboardState, calendarProvider?: Calend
 
       if (request.method === "POST") {
         switch (url.pathname) {
+          case "/api/scheduler": {
+            const scheduler = state.scheduler();
+            if (!scheduler.controls) throw new RequestError(403, "Scheduler controls are disabled.");
+            const { mode } = z.object({ mode: z.enum(["running", "paused", "stopped"]) }).parse(await body(request));
+            if (mode === "running" && !scheduler.serviceOnline)
+              throw new RequestError(409, "The scheduler service is offline.");
+            if (mode === "running" && (scheduler.cooldownUntilMs ?? 0) > state.clock())
+              throw new RequestError(409, "The provider cooldown is active.");
+            json(response, state.setSchedulerMode(mode));
+            return;
+          }
           case "/api/watch":
             json(response, state.saveWatch(await body(request)));
             return;

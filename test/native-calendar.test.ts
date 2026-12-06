@@ -271,9 +271,18 @@ test("calendar is an ordinary private operation across CLI, REST and MCP", async
             `${syntheticDashboard.url}/api/state?watch=${zqn.id}&from=2027-04-01&departure=2027-04-01&return=2027-04-13`,
           )
         ).json();
-        assert.ok(zqnView.prices.cells.some((row: { source: string }) => row.source === "synthetic"));
-        assert.equal(zqnView.prices.history.length, 1);
-        assert.equal(zqnView.prices.history[0].fare, 89_000);
+        assert.deepEqual(zqnView.prices.cells, []);
+        const demoView = new DashboardState(join(home, "fare-atlas.sqlite"), true, state.clock, false);
+        try {
+          const zqnDemo = demoView.snapshot(zqn.id, "2027-04-01", {
+            departureDate: "2027-04-01",
+            returnDate: "2027-04-13",
+          });
+          assert.ok(zqnDemo.prices?.cells.some((row) => row.source === "synthetic"));
+          assert.equal(zqnDemo.prices?.history[0].fare, 89_000);
+        } finally {
+          demoView.close();
+        }
 
         const dgo = state.store.watches.save({
           ...zqn,

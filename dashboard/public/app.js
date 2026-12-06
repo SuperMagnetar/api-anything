@@ -207,6 +207,49 @@ function comparisons() {
   );
 }
 
+function schedulerPanel() {
+  const scheduler = state.scheduler;
+  const totals = scheduler.totals;
+  const online = scheduler.serviceOnline;
+  const time = (ms) => new Date(ms).toLocaleString();
+  const stopping = scheduler.mode !== "running" && scheduler.recent[0]?.status === "running";
+  const status = stopping ? `${scheduler.mode} · finishing current attempt` : scheduler.mode;
+  const next = scheduler.nextExecutionMs;
+  const controls = scheduler.controls
+    ? `<div class="controls">
+        <button data-scheduler="running" ${!online || scheduler.mode === "running" || cooldown(scheduler) ? "disabled" : ""}>Start monitoring</button>
+        <button data-scheduler="paused" ${scheduler.mode !== "running" ? "disabled" : ""}>Pause</button>
+        <button data-scheduler="stopped" ${scheduler.mode === "stopped" ? "disabled" : ""}>Stop</button>
+      </div>`
+    : "";
+  const completed = totals.complete ?? 0;
+  const requests = totals.calendarRequests ?? 0;
+  return panel(
+    "Monitoring",
+    `${escape(status)} · ${online ? "Service online" : "Service offline"}`,
+    `<div class="metrics">
+      ${metric("Calendar requests", count(requests), `${count(totals.attempts)} attempts / ${scheduler.limits.dailyAttempts} allowed per day`)}
+      ${metric("Completed searches", count(completed), requests ? `${Math.round(100 * (completed / requests))}% of calendar requests completed a job` : "No calendar requests in the past 24 hours")}
+      ${metric("Date coverage", `${count(totals.coveredDates ?? 0)}/${count(totals.requestedDates ?? 0)}`, totals.meanResponseMs == null ? "Response time unavailable" : `${(totals.meanResponseMs / 1000).toFixed(1)} s mean response`)}
+    </div>
+    <p>Past 24 hours · ${count(totals.airportLookups ?? 0)} airport lookups · ${count(totals.metadataRequests ?? 0)} airport metadata requests · ${count(totals.assetRequests ?? 0)} assets · ${count(totals.documentRequests ?? 0)} documents · ${count(totals.policyRequests ?? 0)} policy checks · ${count(totals.unmeteredAttempts ?? 0)} attempts with incomplete request counts</p>
+    ${online && scheduler.mode === "running" ? `<p>${next && next > state.now ? `Next attempt no earlier than ${escape(time(next))}` : "Waiting for eligible work"}</p>` : ""}
+    ${
+      scheduler.recent.length
+        ? `<ul class="list">${scheduler.recent
+            .map(
+              (row) => `<li><div>
+      <strong>${escape(row.destination)} · ${row.nights} nights</strong>
+      <small>${dateLabel(row.departureFrom)}–${dateLabel(row.departureThrough)} · ${escape(time(row.startedAtMs))}</small>
+      </div><small>${escape(row.status)}${row.coveredDates == null ? "" : ` · ${row.coveredDates}/${row.coveredDates + row.missingDates} dates`}${row.failure ? ` · ${escape(row.failure)}` : ""}</small></li>`,
+            )
+            .join("")}</ul>`
+        : empty("No scheduler attempts recorded.")
+    }`,
+    controls,
+  );
+}
+
 function queue(compact = false) {
   const dateRange = (first, last) => (first === last ? dateLabel(first) : `${dateLabel(first)}–${dateLabel(last)}`);
   return panel(
@@ -394,7 +437,7 @@ function render() {
       `<div class="stack">${heatmap(state, true)}<div class="grid"><div>${comparisons()}</div><div>${priceHistory(state)}</div></div></div>`,
     queue: () =>
       heading("Search queue", "Inspect pending work and provider cooldowns.", watchPicker()) +
-      `<div class="grid"><div>${queue()}</div><div class="stack">${workload()}${health()}</div></div>`,
+      `<div class="grid"><div>${queue()}</div><div class="stack">${schedulerPanel()}${workload()}${health()}</div></div>`,
   };
   content.innerHTML = views[page]();
   const newScroller = content.querySelector(".heat-scroll");
@@ -491,7 +534,16 @@ document.addEventListener("click", async (event) => {
   if (!state) return;
   const { dataset } = button;
   try {
-    if ("new" in dataset) openEditor();
+    if (dataset.scheduler) {
+      if (
+        dataset.scheduler === "running" &&
+        !window.confirm("Start unattended calendar monitoring with the configured request limits?")
+      )
+        return;
+      button.disabled = true;
+      await api("/api/scheduler", { mode: dataset.scheduler });
+      await load();
+    } else if ("new" in dataset) openEditor();
     else if ("import" in dataset) {
       dialog.innerHTML = importEditor();
       dialog.showModal();
@@ -625,4 +677,7 @@ window.addEventListener("hashchange", () => {
   if (state) render();
 });
 window.addEventListener("resize", repaintChart);
+window.setInterval(() => {
+  if (view() === "queue" && !document.hidden && !dialog.open && !content.contains(document.activeElement)) void load();
+}, 10000);
 void load();

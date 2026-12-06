@@ -3,6 +3,7 @@ import { calendarRequestSchema, epochDay, isoDate } from "../src/flights/calenda
 import { flightRequestSchema } from "../src/flights/model.ts";
 import { meetsFareThreshold } from "../src/flights/thresholds.ts";
 import { watchComparisonRoutes, watchPriority, watchThresholds } from "../src/flights/watch/model.ts";
+import { initScheduler, schedulerControl, schedulerLimits } from "../src/flights/watch/scheduler-control.ts";
 
 const dayMs = 86_400_000;
 export const provider = "google-flights-passive";
@@ -33,34 +34,32 @@ export function windows(watch, day) {
     }
     from = endOfPair + 1;
   }
-  return requests.slice(0, watch.maxCalendarSearches);
+  return requests;
 }
 
 export class SchedulerState {
   constructor(file) {
     this.db = new DatabaseSync(file);
-    this.db.exec(`
-      PRAGMA busy_timeout = 5000;
-      CREATE TABLE IF NOT EXISTS calendar_scheduler (
-        id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, next_ms INTEGER NOT NULL
-      );
-      INSERT OR IGNORE INTO calendar_scheduler VALUES (1, 'stopped', 0);
-      CREATE TABLE IF NOT EXISTS calendar_scheduler_watches (
-        watch_id TEXT PRIMARY KEY, cycle TEXT NOT NULL, cursor INTEGER NOT NULL, tried INTEGER NOT NULL,
-        due_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS calendar_scheduler_attempts (
-        id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, started_ms INTEGER NOT NULL,
-        request TEXT NOT NULL, result TEXT
-      );
-    `);
+    this.db.exec("PRAGMA busy_timeout = 5000");
+    initScheduler(this.db);
   }
   close() {
     this.db.close();
   }
 
   control(mode) {
-    this.db.prepare("UPDATE calendar_scheduler SET mode = ? WHERE id = 1").run(mode);
+    schedulerControl(this.db, mode);
+  }
+  heartbeat(ms) {
+    this.db.prepare("UPDATE calendar_scheduler_service SET heartbeat_ms=? WHERE id=1").run(ms);
+  }
+  budgetUntil(now, limit) {
+    const oldest = this.db
+      .prepare(
+        "SELECT started_ms FROM calendar_scheduler_attempts WHERE started_ms>? ORDER BY started_ms DESC, id DESC LIMIT 1 OFFSET ?",
+      )
+      .get(now - dayMs, limit - 1);
+    return oldest ? oldest.started_ms + dayMs : 0;
   }
   pace(until) {
     this.db.prepare("UPDATE calendar_scheduler SET next_ms = MAX(next_ms, ?) WHERE id = 1").run(until);
@@ -86,7 +85,7 @@ export class SchedulerState {
         })),
     };
   }
-  work(watches, now) {
+  work(watches, now, operational = false) {
     const inactive = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'airfare_dashboard_archived'").get()
       ? new Set(
           this.db
@@ -106,10 +105,12 @@ export class SchedulerState {
       .filter((watch) => supported(watch) && !inactive.has(watch.id))
       .map((watch) => {
         const old = state.get(watch.id);
-        if ((old?.due_ms ?? 0) > now) return { watch, next: old.due_ms, last: old.last_ms };
+        const floor = schedulerLimits.routeSpacingHours[watch.priority] * 3_600_000;
+        const next = Math.max(old?.due_ms ?? 0, operational && old ? old.last_ms + floor : 0);
+        if (next > now) return { watch, next, last: old.last_ms };
         const cycle = old?.due_ms ? day : (old?.cycle ?? day);
-        const cursor = old?.due_ms ? 0 : (old?.cursor ?? 0);
         const plan = windows(watch, cycle);
+        const cursor = (old?.cursor ?? 0) < plan.length ? Math.max(old?.cursor ?? 0, 0) : 0;
         const index = plan.findIndex((r, i) => i >= cursor && r.departure.through >= day);
         const count = this.db
           .prepare("SELECT COUNT(*) AS total FROM calendar_scheduler_attempts WHERE watch_id=? AND started_ms>=?")
@@ -132,21 +133,30 @@ export class SchedulerState {
           a.next - b.next || watchPriority[a.watch.priority] - watchPriority[b.watch.priority] || a.last - b.last,
       );
   }
-  advance(work, now, repeat) {
-    const cursor = repeat ? work.index : work.index + 1;
-    const due = !work.request || cursor >= work.size ? now + work.watch.refreshDays * dayMs : 0;
+  advance(work, now, repeat, operational = false) {
+    const cursor = repeat || !work.request ? work.index : work.index + 1;
+    const minimumRefresh = operational ? schedulerLimits.minimumRefreshDays[work.watch.priority] : 0;
+    const due =
+      !work.request || cursor >= work.size ? now + Math.max(work.watch.refreshDays, minimumRefresh) * dayMs : 0;
     this.db
       .prepare(`INSERT INTO calendar_scheduler_watches VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(watch_id) DO UPDATE SET cycle=excluded.cycle, cursor=excluded.cursor, tried=excluded.tried,
       due_ms=excluded.due_ms, last_ms=excluded.last_ms`)
       .run(work.watch.id, work.cycle, cursor, repeat ? work.tried + 1 : 0, due, now);
   }
-  begin(work, now) {
-    return Number(
-      this.db
+  begin(work, now, gap = 0) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const id = this.db
         .prepare("INSERT INTO calendar_scheduler_attempts(watch_id, started_ms, request) VALUES (?, ?, ?)")
-        .run(work.watch.id, now, JSON.stringify(work.request)).lastInsertRowid,
-    );
+        .run(work.watch.id, now, JSON.stringify(work.request)).lastInsertRowid;
+      if (gap) this.pace(now + gap);
+      this.db.exec("COMMIT");
+      return Number(id);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   finish(id, result) {
     this.db.prepare("UPDATE calendar_scheduler_attempts SET result=? WHERE id=?").run(JSON.stringify(result), id);

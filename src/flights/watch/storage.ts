@@ -334,7 +334,7 @@ export class CalendarWatchStore {
       SELECT j.request, p.job_id AS id, p.coverage FROM calendar_watch_passive p
       JOIN calendar_watch_jobs j ON j.id = p.job_id JOIN calendar_watches w ON w.id = j.watch_id
       WHERE p.provider = ? AND j.source = 'live' AND j.kind = 'discovery' AND j.status = 'queued'
-        AND json_extract(w.settings, '$.enabled') = 1
+        AND COALESCE(json_extract(w.settings, '$.enabled'), 1) = 1
     `)
       .all(run.provider) as { id: number; request: string; coverage: string }[];
     return pending.flatMap((row) => {
@@ -373,6 +373,20 @@ export class CalendarWatchStore {
         );
       return [{ jobId: row.id, runId, covered, missing, responseStatus: run.status }];
     });
+  }
+
+  claimLiveVerification(id: number, today: string): (WatchJob & { kind: "verification" }) | undefined {
+    const row = this.db
+      .prepare(`
+      UPDATE calendar_watch_jobs SET status='running'
+      WHERE id=? AND source='live' AND kind='verification' AND status='queued'
+        AND json_extract(request,'$.departureDate')>=?
+        AND watch_id IN (SELECT id FROM calendar_watches WHERE COALESCE(json_extract(settings,'$.enabled'),1)=1)
+      RETURNING *
+    `)
+      .get(wholeAmount.parse(id), z.iso.date().parse(today)) as unknown as JobRow | undefined;
+    const picked = row && job(row);
+    return picked?.kind === "verification" ? picked : undefined;
   }
 
   claimNext(watchId?: string, source: CalendarSource = "synthetic"): WatchJob | undefined {

@@ -3,6 +3,8 @@ import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { attachEndpoint } from "../src/attach.ts";
 import { calendarRequestSchema, epochDay } from "../src/flights/calendar/model.ts";
+import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
+import { DEFAULT_FLIGHT_COOLDOWN_MS } from "../src/flights/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
 import { configureCalendar } from "./calendar-browser-controls.mjs";
 import { calendarRequestFromForm } from "./passive-calendar.mjs";
@@ -56,6 +58,14 @@ export function documentKind(url) {
   if (url.pathname.startsWith(`${landing}/search`)) return "flight-search";
   if (url.pathname.startsWith("/sorry/")) return "challenge";
   return "other-google-page";
+}
+
+async function visibleChallenge(page) {
+  return page
+    ?.getByText(/unusual traffic|verify you are human|too many requests|^verifying(?:\.{3}|…)?$/i)
+    .first()
+    .isVisible()
+    .catch(() => false);
 }
 
 function visibleButton(page, text) {
@@ -126,10 +136,11 @@ export function genericRules(text) {
   return (url) => rules.find((entry) => entry.pattern.test(url.pathname + url.search))?.allow ?? true;
 }
 
-async function policies() {
+async function policies(onRequest) {
   const entries = await Promise.all(
     assetOrigins.map(async (origin) => {
       try {
+        onRequest();
         const response = await fetch(`${origin}/robots.txt`, { redirect: "error", signal: AbortSignal.timeout(5000) });
         if (!response.ok) return [origin, null];
         return [origin, genericRules(await response.text())];
@@ -228,6 +239,7 @@ async function run(file, watchId, from, through, nights, mode) {
   const metadataAirports = new Set();
   let assets = 0;
   let documents = 0;
+  let policyRequests = 0;
   let job;
   let phase = "preflight";
   let release;
@@ -256,7 +268,7 @@ async function run(file, watchId, from, through, nights, mode) {
     const timing = store.providerTiming(provider);
     if ((timing.cooldownUntilMs ?? 0) > now || now - (timing.lastCheckedAtMs ?? 0) < watch.minIntervalMs)
       throw new Error("Provider is cooling down or pacing.");
-    const permitted = await policies();
+    const permitted = await policies(() => policyRequests++);
     const accessReason = (url) => {
       if (!url) return "invalid-url";
       if (!permitted.has(url.origin)) return "application-origin-allowlist";
@@ -274,7 +286,7 @@ async function run(file, watchId, from, through, nights, mode) {
     job = store.watches.queuePassiveWindow(watchId, selected, provider, now);
     const jobState = () => store.watches.job(job.jobId);
     const done = () => jobState()?.status === "done";
-    if (done()) return { jobId: job.jobId, sent, status: "cached", outcome: jobState().outcome };
+    if (done()) return { jobId: job.jobId, sent, policyRequests, status: "cached", outcome: jobState().outcome };
     const missing = store.watches.passiveMissingDates(job.jobId, selected);
     const goal =
       mode === "--missing" && missing.length
@@ -313,7 +325,13 @@ async function run(file, watchId, from, through, nights, mode) {
       if (stop) throw new Error(stop);
     };
     page.on("response", (response) => {
-      if ([401, 403, 429, 451, 503].includes(response.status())) stop = `Stopped on HTTP ${response.status()}.`;
+      const status = response.status();
+      if ([401, 403, 429, 451, 503].includes(status)) {
+        stop = `Stopped on HTTP ${status}.`;
+        const outcome = parseCalendarResponse(selected, { status, body: "", headers: response.headers() });
+        const wait = outcome.status === "rate-limited" ? (outcome.retryAfterMs ?? DEFAULT_FLIGHT_COOLDOWN_MS) : 600_000;
+        store.holdProvider(provider, wait);
+      }
       const request = response.request();
       if (request.isNavigationRequest() || ["xhr", "fetch"].includes(request.resourceType()))
         report({
@@ -434,16 +452,16 @@ async function run(file, watchId, from, through, nights, mode) {
     check();
     if (await page.evaluate(() => !!navigator.serviceWorker?.controller))
       throw new Error("A controlling service worker makes the request budget unverifiable.");
-    const challenge = page
-      .getByText(/unusual traffic|verify you are human|too many requests|^verifying(?:\.{3}|…)?$/i)
-      .first();
     const waitForLanding = async () => {
       phase = "landing readiness";
       const airportEditor = page.locator('input[aria-label^="Where from?"]:visible').first();
       const deadline = Date.now() + 8000;
       for (;;) {
         check();
-        if (await challenge.isVisible()) throw new Error("Browser access challenge.");
+        if (await visibleChallenge(page)) {
+          store.holdProvider(provider, 600_000);
+          throw new Error("Browser access challenge.");
+        }
         if ((await airportEditor.isVisible()) && Date.now() - lastLandingCommit >= 900) return;
         if (Date.now() >= deadline) throw new Error("The landing-page airport editor did not settle.");
         await page.waitForTimeout(150);
@@ -510,7 +528,10 @@ async function run(file, watchId, from, through, nights, mode) {
     }
     for (let i = 0; i < 120 && !done() && !stop; i++) {
       if ((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()) stop = "Provider entered cooldown.";
-      if (await challenge.isVisible()) stop = "Browser access challenge.";
+      if (await visibleChallenge(page)) {
+        store.holdProvider(provider, 600_000);
+        stop = "Browser access challenge.";
+      }
       if (!sent && i >= 11) break;
       await page.waitForTimeout(250);
     }
@@ -521,12 +542,17 @@ async function run(file, watchId, from, through, nights, mode) {
       airportMetadata: metadataAirports.size,
       assets,
       documents,
+      policyRequests,
       phase,
       handoff,
       status: done() ? "complete" : "pending",
       outcome: stop ?? jobState()?.outcome,
     };
   } catch (error) {
+    if (!stop && (await visibleChallenge(page))) {
+      store.holdProvider(provider, 600_000);
+      stop = "Browser access challenge.";
+    }
     if (trace && page) {
       const calendar = await page
         .evaluate(() => ({
@@ -577,6 +603,7 @@ async function run(file, watchId, from, through, nights, mode) {
       airportMetadata: metadataAirports.size,
       assets,
       documents,
+      policyRequests,
       phase,
       handoff,
       status: "stopped",

@@ -131,6 +131,15 @@ export class FlightStore {
     }
   }
 
+  holdProvider(provider: string, waitMs: number, at = Date.now()): void {
+    recordProviderCooldown(
+      this.#db,
+      providerIdSchema.parse(provider),
+      wholeAmount.parse(at),
+      wholeAmount.parse(waitMs),
+    );
+  }
+
   providerTiming(provider: string) {
     const id = providerIdSchema.parse(provider);
     const { lastCheckedAtMs } = this.#db

@@ -1348,3 +1348,97 @@ The scheduler returned to stopped after the pilot. The wider watchlist
 and other durations still need operational coverage validation. A provider
 window that extends beyond a watch's horizon is rejected and can leave
 missing dates near the horizon boundary.
+
+### Operational monitoring service
+
+Normal database mode hides synthetic prices, history, activity, alerts, and
+jobs. Existing simulation records are retained and remain available with
+`--demo`. Captured records retain their captured label. The scheduler
+uses only genuine precise observations for comparisons and historical
+thresholds.
+
+The optional systemd worker uses the existing SQLite file. It starts idle
+on a stopped database and resumes persisted running intent after a reboot
+only if an operator previously started monitoring. It limits service
+execution to 24 attempts in any rolling 24 hours and at least three minutes
+between attempts. Interrupted attempts conservatively consume an attempt
+slot. Individual watches wait at least 3, 6, or 12 hours between attempts
+according to high, normal, or low priority. After completing a cycle, the
+minimum refresh delay is 7, 10, or 14 days respectively. Longer configured
+watch intervals still apply. One admitted calendar request per attempt,
+the separate supporting-request limits, and persistent provider cooldowns
+still apply. Bounded pilots use the explicit `once` command instead.
+
+The Search queue page reports the worker heartbeat, persisted operator
+intent, earliest next execution, recent attempts, 24-hour coverage,
+response times and admitted browser requests by class. When a crash
+prevents a full count, the attempt is flagged separately. Pause and Stop
+allow a bounded in-flight browser operation to finish. A browser failure
+discards the affected browser. The next eligible operation starts clean.
+The service retains pacing and coverage across worker restarts.
+
+After approval, install and start the idle service using the same database
+that Fare Atlas already opens:
+
+```sh
+cd /opt/api-anything
+DB=/home/api/.local/state/fare-atlas/preview-YghoUe/demo.sqlite
+sudo -u api /usr/bin/node --import tsx examples/calendar-scheduler.mjs "$DB" stop
+sudo install -d -m 0755 /etc/fare-atlas
+printf 'FARE_ATLAS_DB=%s\n' "$DB" | sudo tee /etc/fare-atlas/monitor.env >/dev/null
+sudo install -m 0644 deploy/fare-atlas-monitor.service /etc/systemd/system/fare-atlas-monitor.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now fare-atlas-monitor.service
+```
+
+Start or restart the dashboard process on port 8788 under its existing
+account with its existing database and add `--scheduler-controls`:
+
+```sh
+sudo -u api /usr/bin/node --import tsx dashboard/main.ts --db "$DB" --port 8788 --scheduler-controls
+```
+
+In **Search queue → Monitoring**, select **Start monitoring** and confirm.
+Use **Pause** to hold work or **Stop** to clear running intent. To disable
+the service at boot and stop it, persist Stop first. The CLI can issue
+the same Stop without a dashboard:
+
+```sh
+sudo -u api /usr/bin/node --import tsx examples/calendar-scheduler.mjs "$DB" stop
+sudo systemctl disable --now fare-atlas-monitor.service
+```
+
+Exact-date comparisons remain queued until there is an independently
+authorized itinerary provider. The exported `runAuthorizedVerification`
+library entry point claims one live verification job and records a matching
+itinerary through the existing FlightStore. It honors provider pacing and
+cooldowns and rejects the restricted Google Flights transport and fixture
+providers. No live connector is installed or called by the scheduler.
+
+#### Rollout and comparison validation
+
+The bounded rollout exercised all five 10–14-night durations. The
+February–March batches completed ICN, KEF and KIX at 10 nights, AMS at
+12 nights, OTP and VIE at 13 nights, and DUB at 14 nights. NRT and OSL
+completed April–May at 14 nights after earlier airport-selection stalls.
+Oslo covered 61 dates, including five without returned fares. HEL and CPH
+returned in-band provider errors and remained pending. Those failed calendar
+requests were not replayed.
+
+On a disposable backup of the database, the genuine KEF run priced at
+$742 was tested with a matching absolute target. It queued SWO, TUL, ICT
+and DFW exactly once. The original operational target was preserved.
+The service was exercised locally in idle mode against a separate SQLite
+copy. Its heartbeat appeared and cleared on termination. Systemd unit
+verification passed.
+
+The final bounded batch completed Auckland at 11 nights with 59/59 dates.
+Lisbon returned an in-band provider error. Durango stalled at airport
+selection. Rome attempted to leave the guarded landing workflow and its
+calendar request was never sent. An unexpected navigation now pauses the
+worker. Across the rollout, 18 attempts admitted 13 calendar requests and
+stored 589 precise genuine observations in ten runs. Ten additional
+preferred destinations now have a completed live window, alongside the
+prior Queenstown and Munich pilot. SQLite quick check passed. The
+operational scheduler finished stopped with zero in-flight attempts, and
+the systemd unit was left uninstalled.

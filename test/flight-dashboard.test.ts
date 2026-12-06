@@ -4,16 +4,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { type TestContext, test } from "node:test";
 import { chromium } from "playwright-core";
 import { dashboardServer } from "../dashboard/server.js";
 import { DashboardState } from "../dashboard/state.js";
 import { browserChoice } from "../src/browser.js";
 
-async function fixture(t: TestContext, demo: boolean) {
+async function fixture(t: TestContext, demo: boolean, schedulerControls = false) {
   const dir = mkdtempSync(join(tmpdir(), "flight-dashboard-test-"));
   const file = join(dir, "test.sqlite");
-  const state = new DashboardState(file, demo, () => Date.parse("2026-12-05T22:00:00Z"));
+  const state = new DashboardState(file, demo, () => Date.parse("2026-12-05T22:00:00Z"), demo, schedulerControls);
   const server = dashboardServer(state);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -132,7 +133,9 @@ test("database mode persists settings, rejects cross-origin writes, and cannot s
     assert.equal(snapshot.watch?.id, "japan");
     assert.equal(snapshot.notifications.channel, "off");
     assert.equal(snapshot.costs[0]?.parkingPerDayMinor, 900);
-    assert.equal(snapshot.providers[0]?.cooldownUntilMs, state.clock() + 60_000);
+    assert.deepEqual(snapshot.providers, []);
+    assert.deepEqual(snapshot.recent, []);
+    assert.equal(reopened.store.providerTiming("synthetic-test").cooldownUntilMs, state.clock() + 60_000);
   } finally {
     reopened.close();
   }
@@ -195,6 +198,7 @@ test("Chromium renders the dashboard and saves a watch at desktop and mobile wid
       await page.getByRole("link", { name: link, exact: true }).click();
       await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, heading);
+      if (heading === "Search queue") await page.getByRole("heading", { name: "Monitoring" }).waitFor();
     }
     assert.deepEqual(errors, []);
   } finally {
@@ -316,10 +320,10 @@ test("overview finds deals beyond the selected calendar and queue reports fixed 
       );
     }
   }
-  state.store.watches.enqueue("2026-12-05", "okc-zqn");
+  state.store.watches.enqueue("2026-12-05", "okc-zqn", { source: "live" });
   const kef = state.store.watches.list().find((watch) => watch.destination === "KEF")!;
   state.store.watches.save({ ...kef, departureDate: "2027-02-01", adults: 2, priority: "low" });
-  state.store.watches.enqueue("2026-12-05", "okc-kef");
+  state.store.watches.enqueue("2026-12-05", "okc-kef", { source: "live" });
   state.store.watches.setEnabled("okc-kef", false);
   const first = await (await get("/api/state?watch=okc-muc")).json();
   assert.deepEqual(
@@ -364,4 +368,25 @@ test("overview finds deals beyond the selected calendar and queue reports fixed 
     second.globalDeals.map((deal: { destination: string }) => deal.destination),
     ["ZQN", "KEF"],
   );
+});
+
+test("monitoring controls require an online service, honor same-origin checks and persist intent", async (t) => {
+  const { get, post, state, file } = await fixture(t, false, true);
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  assert.equal((await (await get()).json()).scheduler.mode, "stopped");
+  assert.equal((await post("/api/scheduler", { mode: "running" })).status, 409);
+  db.prepare("UPDATE calendar_scheduler_service SET heartbeat_ms=? WHERE id=1").run(state.clock());
+  assert.equal((await post("/api/scheduler", { mode: "running" }, { origin: "https://other.test" })).status, 403);
+  assert.equal((await post("/api/scheduler", { mode: "running" })).status, 200);
+  assert.equal((await (await get()).json()).scheduler.mode, "running");
+  assert.equal((await post("/api/scheduler", { mode: "paused" })).status, 200);
+  const reopened = new DashboardState(file, false, state.clock);
+  try {
+    assert.equal(reopened.scheduler().mode, "paused");
+    assert.equal(reopened.scheduler().controls, false);
+  } finally {
+    reopened.close();
+  }
+  assert.equal((await post("/api/scheduler", { mode: "stopped" })).status, 200);
 });

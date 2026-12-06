@@ -49,3 +49,5 @@ export { type FlightObservation, FlightStore, type LatestFlightPrice } from "./s
 export { DRY_RUN_PROVIDER, runCalendarDryRun } from "./watch/dry-run.js";
 export { type CalendarWatch, type CalendarWatchInput, calendarWatchSchema, watchWorkload } from "./watch/model.js";
 export type { WatchJob } from "./watch/storage.js";
+
+export { runAuthorizedVerification } from "./watch/verify.js";

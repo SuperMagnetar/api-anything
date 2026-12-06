@@ -1,0 +1,21 @@
+[Unit]
+Description=Fare Atlas calendar monitoring
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/fare-atlas/monitor.env
+
+[Service]
+Type=simple
+User=api
+Group=api
+WorkingDirectory=/opt/api-anything
+EnvironmentFile=/etc/fare-atlas/monitor.env
+ExecStart=/usr/bin/xvfb-run -a /usr/bin/node --import tsx /opt/api-anything/examples/calendar-scheduler.mjs ${FARE_ATLAS_DB} serve --live
+Restart=on-failure
+RestartSec=60
+TimeoutStopSec=120
+UMask=0077
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

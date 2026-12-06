@@ -8,6 +8,7 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { browserChoice } from "../src/browser.ts";
 import { FlightStore } from "../src/flights/storage.ts";
+import { schedulerLimits } from "../src/flights/watch/scheduler-control.ts";
 import { provider, SchedulerState, supported, windows } from "./calendar-scheduler-state.mjs";
 
 function processFor(command, args, env = process.env) {
@@ -22,6 +23,7 @@ function processFor(command, args, env = process.env) {
     child.once("close", (code) => resolve(code ?? -1));
   });
   return {
+    alive: () => child.exitCode === null && child.signalCode === null,
     output: () => output,
     finished,
     async close() {
@@ -48,7 +50,8 @@ async function waitFor(read, timeout) {
 
 class BrowserRun {
   async open() {
-    if (this.endpoint) return;
+    if (this.endpoint && this.chrome.alive()) return;
+    if (this.chrome) await this.close();
     const binary = browserChoice()?.bin;
     if (!binary || !process.env.DISPLAY) throw new Error("Chromium and an X display are required.");
     this.dir = mkdtempSync(join(tmpdir(), "fare-atlas-scheduler-"));
@@ -108,8 +111,9 @@ class BrowserRun {
         .filter((line) => line.startsWith("{"))
         .map((line) => {
           try {
-            const { outcome, status, protocol, transport, reason, runId, covered, prices } = JSON.parse(line);
-            return { outcome, status, protocol, transport, reason, runId, covered, prices };
+            const { outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs } =
+              JSON.parse(line);
+            return { outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs };
           } catch {
             return undefined;
           }
@@ -135,11 +139,13 @@ class BrowserRun {
 }
 
 const stopProvider =
-  /cooldown|rate limit|challenge|consent|sign.in|robots|access|disallow|HTTP (?:401|403|429|451|503)/i;
+  /cooldown|rate limit|challenge|consent|sign.in|robots|access|disallow|navigation left|navigation budget|guard failed|service worker|HTTP (?:401|403|429|451|503)/i;
 
 async function main(file, command, args) {
-  if (!file || !["status", "start", "once", "pause", "stop"].includes(command))
-    throw new Error("Usage: calendar-scheduler.mjs DB status|start|once|pause|stop [--live] [--watch ID] [--max N]");
+  if (!file || !["status", "start", "serve", "once", "pause", "stop"].includes(command))
+    throw new Error(
+      "Usage: calendar-scheduler.mjs DB status|start|serve|once|pause|stop [--live] [--watch ID] [--max N]",
+    );
   const { values } = parseArgs({
     args,
     options: {
@@ -150,7 +156,10 @@ async function main(file, command, args) {
       nights: { type: "string" },
     },
   });
-  const active = command === "start" || command === "once";
+  const service = command === "serve";
+  const active = service || command === "start" || command === "once";
+  const operational = active && command !== "once";
+  const gap = operational ? schedulerLimits.minimumGapMs : 30_000;
   const max = Number(values.max ?? 2);
   if (active && (!values.live || (command === "once" && (!Number.isInteger(max) || max < 1 || max > 10))))
     throw new Error("Live execution requires --live. A bounded run accepts --max 1 through 10.");
@@ -164,6 +173,7 @@ async function main(file, command, args) {
   const state = new SchedulerState(file);
   const browser = new BrowserRun();
   let release;
+  let heartbeat;
   let interrupted = false;
   const signal = () => {
     interrupted = true;
@@ -204,14 +214,20 @@ async function main(file, command, args) {
       );
       return;
     }
-    if (!watches().some(supported)) throw new Error("No eligible watches matched the selection.");
+    const eligible = state.work(watches(), Date.now()).map(({ watch }) => watch.id);
+    if (!service && !eligible.length) throw new Error("No eligible watches matched the selection.");
+    if (values.watch?.some((id) => !eligible.includes(id)))
+      throw new Error("Select only enabled, supported watches by their configured IDs.");
     release = await store.claimProvider("calendar-browser-scheduler");
     if (!release) throw new Error("Another scheduler is running.");
     state.recover();
-    state.control("running");
+    if (service) {
+      state.heartbeat(Date.now());
+      heartbeat = setInterval(() => state.heartbeat(Date.now()), 4000);
+    } else state.control("running");
     const seen = new Set();
     const plans = (now) =>
-      state.work(watches(), now).map((work) => ({
+      state.work(watches(), now, operational).map((work) => ({
         ...work,
         ...(values.window
           ? {
@@ -225,18 +241,31 @@ async function main(file, command, args) {
       throw new Error("The selected date and duration must match a planned window for each pilot watch.");
     let attempted = 0;
     let providerFailures = 0;
-    while (!interrupted && state.mode() === "running" && (command === "start" || attempted < max)) {
+    while (!interrupted && (service || (state.mode() === "running" && (command === "start" || attempted < max)))) {
+      if (state.mode() !== "running") {
+        await browser.close();
+        providerFailures = 0;
+        await sleep(2000);
+        continue;
+      }
       const now = Date.now();
       const work = plans(now).find(({ watch }) => !seen.has(watch.id));
-      if (!work) break;
+      if (!work) {
+        if (!service) break;
+        await sleep(2000);
+        continue;
+      }
       const timing = store.providerTiming(provider);
       if ((timing.cooldownUntilMs ?? 0) > now) {
         state.control("paused");
         console.log(
           JSON.stringify({ status: "paused", outcome: "provider-cooldown", untilMs: timing.cooldownUntilMs }),
         );
+        if (service) continue;
         break;
       }
+      const budgetUntil = operational ? state.budgetUntil(now, schedulerLimits.dailyAttempts) : 0;
+      if (budgetUntil) state.pace(budgetUntil);
       const next = Math.max(work.next, state.nextAt(), (timing.lastCheckedAtMs ?? 0) + work.watch.minIntervalMs);
       if (next > now) {
         if (command === "once" && work.next > now) break;
@@ -244,11 +273,10 @@ async function main(file, command, args) {
         continue;
       }
       if (!work.request) {
-        state.advance(work, now, false);
+        state.advance(work, now, false, operational);
         continue;
       }
-      const id = state.begin(work, now);
-      state.pace(now + 30000);
+      const id = state.begin(work, now, gap);
       attempted++;
       if (command === "once") seen.add(work.watch.id);
       let result;
@@ -274,28 +302,34 @@ async function main(file, command, args) {
         result = { ...result, status: "failed", outcome: String(error.message).split("\n")[0] };
         await browser.close();
       }
-      const classification = result.collection?.findLast((row) => row.reason)?.reason;
+      const rateLimited = result.collection?.some((row) => row.outcome === "rate-limited");
+      const restricted =
+        rateLimited ||
+        stopProvider.test(result.outcome ?? "") ||
+        result.collection?.some((row) => row.reason === "access-required");
+      const classification = rateLimited ? "rate-limited" : result.collection?.findLast((row) => row.reason)?.reason;
+      if (restricted) result.failure = classification ?? "provider-restriction";
       if (classification || !["cached", "complete"].includes(result.status)) {
-        result.failure = classification ?? (result.sent ? "incomplete-calendar" : "browser-did-not-collect");
+        result.failure ??= classification ?? (result.sent ? "incomplete-calendar" : "browser-did-not-collect");
         if (result.jobId) store.watches.notePassiveFailure(result.jobId, result.failure);
       }
+      if (result.sent === 0 && result.status === "stopped") await browser.close();
       if (result.failure === "provider-error") providerFailures++;
       else if (result.sent) providerFailures = 0;
-      state.pace(Date.now() + 30000);
+      result.elapsedMs = Date.now() - now;
+      result.metered = result.status !== "failed";
+      state.pace(Date.now() + gap);
       state.finish(id, result);
       console.log(JSON.stringify({ watchId: work.watch.id, request: work.request, ...result }));
-      if (
-        providerFailures >= 2 ||
-        stopProvider.test(result.outcome ?? "") ||
-        result.collection?.some((row) => row.outcome === "rate-limited" || row.reason === "access-required")
-      ) {
-        state.control("paused");
+      if (providerFailures >= 2 || restricted) {
+        if (state.mode() === "running") state.control("paused");
         console.log(
           JSON.stringify({
             status: "paused",
             outcome: providerFailures >= 2 ? "repeated-provider-errors" : "provider-restriction",
           }),
         );
+        if (service) continue;
         break;
       }
       if (!values.window)
@@ -305,11 +339,14 @@ async function main(file, command, args) {
           !["cached", "complete"].includes(result.status) &&
             work.tried < 1 &&
             !result.collection?.some((row) => ["provider-error", "unsupported-request"].includes(row.reason)),
+          operational,
         );
     }
   } finally {
     if (release) {
-      if (state.mode() === "running") state.control("stopped");
+      clearInterval(heartbeat);
+      if (service) state.heartbeat(0);
+      else if (state.mode() === "running") state.control("stopped");
       await browser.close();
       release();
     }

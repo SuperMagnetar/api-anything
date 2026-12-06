@@ -9,6 +9,7 @@ import { DashboardState } from "./state.js";
 const { values } = parseArgs({
   options: {
     demo: { type: "boolean" },
+    "scheduler-controls": { type: "boolean" },
     db: { type: "string" },
     port: { type: "string", default: "8788" },
     "native-calendar-site": { type: "string" },
@@ -19,6 +20,7 @@ const port = Number(values.port);
 const calendarSite = values["authorized-calendar-site"];
 const nativeSite = values["native-calendar-site"];
 if (
+  (values.demo && values["scheduler-controls"]) ||
   (calendarSite && (values.demo || nativeSite)) ||
   (!values.demo && !values.db) ||
   !Number.isInteger(port) ||
@@ -26,7 +28,7 @@ if (
   port > 65_535
 ) {
   console.error(
-    "Usage: npm run dashboard -- --demo [--db PATH] | --db PATH [--port 8788] [--native-calendar-site SITE | --authorized-calendar-site SITE]",
+    "Usage: npm run dashboard -- --demo [--db PATH] | --db PATH [--port 8788] [--scheduler-controls] [--native-calendar-site SITE | --authorized-calendar-site SITE]",
   );
   process.exit(2);
 }
@@ -40,7 +42,13 @@ try {
     : calendarSite
       ? authorizedCalendarProvider(calendarSite)
       : undefined;
-  const state = new DashboardState(file, Boolean(values.demo), Date.now, Boolean(temporary));
+  const state = new DashboardState(
+    file,
+    Boolean(values.demo),
+    Date.now,
+    Boolean(temporary),
+    values["scheduler-controls"],
+  );
   const server = dashboardServer(state, calendarProvider);
   const close = () =>
     server.close(() => {

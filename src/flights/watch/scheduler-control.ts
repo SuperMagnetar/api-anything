@@ -1,0 +1,95 @@
+import type { DatabaseSync } from "node:sqlite";
+
+export const schedulerLimits = {
+  minimumGapMs: 180_000,
+  dailyAttempts: 24,
+  heartbeatMaxAgeMs: 15_000,
+  routeSpacingHours: { high: 3, normal: 6, low: 12 },
+  minimumRefreshDays: { high: 7, normal: 10, low: 14 },
+};
+export type SchedulerMode = "stopped" | "paused" | "running";
+
+export function initScheduler(db: DatabaseSync) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS calendar_scheduler (
+      id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, next_ms INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO calendar_scheduler VALUES (1, 'stopped', 0);
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_watches (
+      watch_id TEXT PRIMARY KEY, cycle TEXT NOT NULL, cursor INTEGER NOT NULL, tried INTEGER NOT NULL,
+      due_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_attempts (
+      id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, started_ms INTEGER NOT NULL,
+      request TEXT NOT NULL, result TEXT
+    );
+    CREATE INDEX IF NOT EXISTS calendar_scheduler_attempt_time ON calendar_scheduler_attempts(started_ms);
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_service (
+      id INTEGER PRIMARY KEY CHECK (id = 1), heartbeat_ms INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO calendar_scheduler_service VALUES (1, 0);
+  `);
+}
+
+export function schedulerControl(db: DatabaseSync, mode: SchedulerMode) {
+  db.prepare("UPDATE calendar_scheduler SET mode = ? WHERE id = 1").run(mode);
+}
+
+export function schedulerStatus(db: DatabaseSync, now: number) {
+  const control = db
+    .prepare(`
+    SELECT mode, next_ms AS pacedUntilMs, heartbeat_ms AS heartbeatMs
+    FROM calendar_scheduler JOIN calendar_scheduler_service USING(id)
+  `)
+    .get() as { mode: SchedulerMode; pacedUntilMs: number; heartbeatMs: number };
+  const totals = db
+    .prepare(`
+    SELECT COUNT(*) AS attempts,
+      SUM(CASE WHEN json_extract(result,'$.status')='complete' THEN 1 ELSE 0 END) AS complete,
+      SUM(CASE WHEN json_extract(result,'$.status')='cached' THEN 1 ELSE 0 END) AS cached,
+      SUM(COALESCE(json_extract(result,'$.sent'),0)) AS calendarRequests,
+      SUM(COALESCE(json_extract(result,'$.auxiliary'),0)) AS airportLookups,
+      SUM(COALESCE(json_extract(result,'$.airportMetadata'),0)) AS metadataRequests,
+      SUM(COALESCE(json_extract(result,'$.assets'),0)) AS assetRequests,
+      SUM(COALESCE(json_extract(result,'$.documents'),0)) AS documentRequests,
+      SUM(COALESCE(json_extract(result,'$.policyRequests'),0)) AS policyRequests,
+      SUM(CASE WHEN result IS NULL OR json_extract(result,'$.metered')=0
+        OR json_extract(result,'$.status')='interrupted' THEN 1 ELSE 0 END) AS unmeteredAttempts,
+      AVG((SELECT MAX(COALESCE(json_extract(c.value,'$.elapsedMs'), r.elapsed_ms))
+        FROM json_each(result,'$.collection') c
+        LEFT JOIN calendar_runs r ON r.id=json_extract(c.value,'$.runId'))) AS meanResponseMs,
+      SUM(COALESCE(json_extract(result,'$.coveredDates'),0)) AS coveredDates,
+      SUM(COALESCE(json_extract(result,'$.coveredDates'),0) +
+        COALESCE(json_array_length(result,'$.missingDates'),0)) AS requestedDates
+    FROM calendar_scheduler_attempts WHERE started_ms > ?
+  `)
+    .get(now - 86_400_000);
+  const recent = db
+    .prepare(`
+    SELECT id, watch_id AS watchId, started_ms AS startedAtMs,
+      json_extract(request,'$.destination') AS destination, json_extract(request,'$.nights') AS nights,
+      json_extract(request,'$.departure.from') AS departureFrom,
+      json_extract(request,'$.departure.through') AS departureThrough,
+      COALESCE(json_extract(result,'$.status'),'running') AS status,
+      json_extract(result,'$.failure') AS failure,
+      json_extract(result,'$.coveredDates') AS coveredDates,
+      json_array_length(result,'$.missingDates') AS missingDates,
+      json_extract(result,'$.elapsedMs') AS elapsedMs
+    FROM calendar_scheduler_attempts ORDER BY id DESC LIMIT 12
+  `)
+    .all();
+  const upcoming = db
+    .prepare(`
+    SELECT watch_id AS watchId, cursor AS windowsProcessed, due_ms AS dueAtMs, last_ms AS lastAtMs
+    FROM calendar_scheduler_watches ORDER BY due_ms, watch_id
+  `)
+    .all();
+  return {
+    ...control,
+    serviceOnline: control.heartbeatMs > now - schedulerLimits.heartbeatMaxAgeMs,
+    limits: schedulerLimits,
+    totals,
+    recent,
+    upcoming,
+  };
+}

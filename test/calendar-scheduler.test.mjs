@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { provider, SchedulerState, windows } from "../examples/calendar-scheduler-state.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
+import { runAuthorizedVerification } from "../src/flights/watch/verify.ts";
 
 function setup(t, overrides = {}) {
   const directory = mkdtempSync(join(tmpdir(), "calendar-scheduler-test-"));
@@ -130,6 +131,108 @@ test("only genuine precise fares satisfy the discovery job and trigger deduplica
       now + 1,
     );
     assert.equal(store.watches.job(second.jobId).status, "done");
+  } finally {
+    state.close();
+  }
+});
+
+test("live itinerary verification claims only one eligible comparison and persists provider cooldown", async (t) => {
+  const { store, watch } = setup(t);
+  const day = "2099-03-01";
+  const args = {
+    origin: "SWO",
+    destination: "ZQN",
+    departureDate: day,
+    returnDate: "2099-03-11",
+    adults: 1,
+    currency: "USD",
+    cabin: "economy",
+  };
+  store.watches.queueComparisons(watch, day, [args], "synthetic");
+  store.watches.queueComparisons(watch, day, [args, { ...args, origin: "DFW" }], "live");
+  const [demo, first, second] = store.watches.jobs();
+  let calls = 0;
+  const connector = {
+    id: "authorized-test",
+    source: "live",
+    async search(request) {
+      calls++;
+      assert.deepEqual(request, args);
+      return { status: "rate-limited", retryAfterMs: 60_000 };
+    },
+  };
+  assert.equal((await runAuthorizedVerification(store, connector, demo.id)).status, "not-eligible");
+  await assert.rejects(
+    runAuthorizedVerification(store, { ...connector, id: "google-flights" }, first.id),
+    /authorized/,
+  );
+  assert.equal((await runAuthorizedVerification(store, connector, first.id)).status, "rate-limited");
+  assert.equal(store.watches.job(first.id).status, "failed");
+  assert.equal((await runAuthorizedVerification(store, connector, second.id)).status, "cooldown");
+  assert.equal(store.watches.job(second.id).status, "queued");
+  assert.equal(calls, 1);
+  const verified = await runAuthorizedVerification(
+    store,
+    {
+      id: "another-authorized-test",
+      source: "live",
+      async search(request) {
+        return {
+          status: "success",
+          options: [
+            {
+              quoteKind: "round-trip-from-outbound",
+              groupFareMinor: 500,
+              outbound: { origin: "DFW", destination: "ZQN" },
+            },
+            {
+              quoteKind: "itinerary",
+              groupFareMinor: 600,
+              outbound: { origin: request.origin, destination: request.destination },
+            },
+          ],
+        };
+      },
+    },
+    second.id,
+  );
+  assert.equal(verified.status, "success");
+  assert.equal(verified.observation.response.options.length, 1);
+  assert.equal(store.watches.job(second.id).status, "done");
+});
+
+test("service attempts reserve a rolling day budget across interrupted runs", (t) => {
+  const { file, watch } = setup(t);
+  const start = Date.parse("2027-02-01T12:00Z");
+  const state = new SchedulerState(file);
+  try {
+    const work = state.work([watch], start)[0];
+    state.begin(work, start, 180_000);
+    assert.equal(state.nextAt(), start + 180_000);
+    state.begin(work, start + 1000);
+    state.recover();
+    assert.equal(state.budgetUntil(start + 2000, 2), start + 86_400_000);
+    assert.equal(state.budgetUntil(start + 86_400_000, 2), 0);
+    state.advance(work, start, false, true);
+    assert.equal(state.work([watch], start + 1000, true)[0].next, start + 6 * 3_600_000);
+  } finally {
+    state.close();
+  }
+});
+
+test("a small watch budget rotates to the next unsearched window after refresh", (t) => {
+  const { file, watch } = setup(t, { maxCalendarSearches: 1 });
+  const now = Date.parse("2027-02-01T12:00Z");
+  const state = new SchedulerState(file);
+  try {
+    const work = state.work([watch], now)[0];
+    state.begin(work, now);
+    state.advance(work, now, false);
+    const exhausted = state.work([watch], now + 1)[0];
+    assert.equal(exhausted.request, undefined);
+    state.advance(exhausted, now + 1, false);
+    const refreshed = state.work([watch], now + 86_400_002)[0];
+    assert.equal(refreshed.request.nights, 11);
   } finally {
     state.close();
   }

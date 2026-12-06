@@ -44,16 +44,21 @@ const attempts = `
     FROM flight_runs JOIN flight_searches ON search_id = flight_searches.id
 `;
 
-export function activity(db: DatabaseSync, store: FlightStore) {
+export function activity(db: DatabaseSync, store: FlightStore, demo: boolean) {
+  const visible = demo
+    ? attempts
+    : `SELECT * FROM (${attempts}) WHERE
+    source IN ('live','captured') OR (source IS NULL AND provider NOT GLOB 'synthetic*')`;
+  const jobsFilter = demo ? "" : " AND source IN ('live','captured')";
   const recent = (
-    db.prepare(`SELECT * FROM (${attempts}) ORDER BY checkedAtMs DESC LIMIT 20`).all() as unknown as Attempt[]
+    db.prepare(`SELECT * FROM (${visible}) ORDER BY checkedAtMs DESC LIMIT 20`).all() as unknown as Attempt[]
   ).map((row) => ({ ...row, synthetic: row.source === "synthetic" || (!row.source && isSynthetic(row.provider)) }));
   const providers = (
     db
       .prepare(`
     SELECT provider, source, status, kind, checkedAtMs FROM (
       SELECT *, ROW_NUMBER() OVER (PARTITION BY provider ORDER BY checkedAtMs DESC, kind) AS rank
-      FROM (${attempts})
+      FROM (${visible})
     ) WHERE rank = 1 ORDER BY provider
   `)
       .all() as unknown as Pick<Attempt, "provider" | "source" | "status" | "kind" | "checkedAtMs">[]
@@ -78,6 +83,7 @@ export function activity(db: DatabaseSync, store: FlightStore) {
         COALESCE(json_extract(request, '$.returnDate'), json_extract(request, '$.returning.through'),
           date(json_extract(request, '$.departure.through'), '+' || json_extract(request, '$.nights') || ' days')) AS returnThrough
       FROM calendar_watch_jobs JOIN calendar_watches ON calendar_watches.id = watch_id
+      WHERE 1=1 ${jobsFilter}
     )
     SELECT *, COALESCE(nights, julianday(returnFrom) - julianday(departureFrom)) AS minNights,
       COALESCE(nights, julianday(returnThrough) - julianday(departureThrough)) AS maxNights
@@ -92,7 +98,7 @@ export function activity(db: DatabaseSync, store: FlightStore) {
     db
       .prepare(`SELECT COUNT(*) AS count FROM calendar_watch_jobs
       JOIN calendar_watches ON calendar_watches.id = watch_id
-      WHERE status = 'running' OR (status = 'queued' AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1)`)
+      WHERE (status = 'running' OR (status = 'queued' AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1)) ${jobsFilter}`)
       .get() as {
       count: number;
     }
@@ -107,6 +113,7 @@ function calendar(
   now: number,
   through = offset(from, windowDays - 1),
   showObservedDurations = false,
+  demo = false,
 ) {
   const market = JSON.stringify([watch.discoveryAirport, watch.destination, watch.adults, watch.currency, watch.cabin]);
   const rows = db
@@ -118,7 +125,7 @@ function calendar(
           PARTITION BY provider, source, rounded_ui, departure_date, return_date ORDER BY COALESCE(observed_at_ms, checked_at_ms) DESC, r.id DESC
         ) AS rank
       FROM calendar_runs r JOIN calendar_prices p ON p.run_id = r.id
-      WHERE market = ? AND departure_date BETWEEN ? AND ?
+      WHERE market = ? AND departure_date BETWEEN ? AND ? AND (? OR r.source IN ('live','captured'))
         AND (julianday(return_date) - julianday(departure_date) BETWEEN ? AND ?
           OR (? AND r.source IN ('live', 'captured')))
         AND (? IS NULL OR departure_date = ?)
@@ -140,6 +147,7 @@ function calendar(
       market,
       from,
       through,
+      Number(demo),
       watch.minNights,
       watch.maxNights,
       Number(showObservedDurations),
@@ -209,12 +217,13 @@ export function globalDeals(
   watches: (CalendarWatch & { archived: boolean })[],
   today: string,
   now: number,
+  demo: boolean,
 ) {
   return watches
     .filter((watch) => watch.enabled && !watch.archived)
     .flatMap((watch) => {
       const through = offset(today, watch.bookingHorizonDays);
-      const deals = qualifyingDeals(watch, calendar(db, watch, today, now, through)).filter(
+      const deals = qualifyingDeals(watch, calendar(db, watch, today, now, through, false, demo)).filter(
         (deal) => deal.returnDate <= through,
       );
       const best = deals[0];
@@ -242,8 +251,9 @@ export function watchPrices(
   costs: AirportCost[],
   now: number,
   selected?: { departureDate: string; returnDate: string },
+  demo = false,
 ) {
-  const cells = calendar(db, watch, from, now, undefined, true);
+  const cells = calendar(db, watch, from, now, undefined, true, demo);
   const deals = qualifyingDeals(watch, cells);
   const dates = selected ?? deals.find(genuinePrice) ?? cells.find(genuinePrice) ?? deals[0] ?? cells[0];
   if (!dates) return { cells, deals, selection: null, comparisons: [], history: [] };
@@ -255,7 +265,7 @@ export function watchPrices(
     cabin: watch.cabin,
     currency: watch.currency,
   };
-  const markets = flightMarkets(db, watch, selection);
+  const markets = flightMarkets(db, watch, selection).filter(({ provider }) => demo || !isSynthetic(provider));
   const comparisons = markets
     .flatMap(({ provider, origin, destination }) => {
       const flight: FlightSearchRequest = { ...request, origin, destination };
@@ -303,19 +313,22 @@ export function watchPrices(
     returning: { from: selection.returnDate, through: selection.returnDate },
   };
   const indicative = calendarProviders.flatMap(({ provider }) =>
-    store.calendar.history(provider, calendarRequest, selection, { limit: 90 }).map((row) => ({
-      ...selection,
-      provider,
-      origin: watch.discoveryAirport,
-      destination: watch.destination,
-      checkedAtMs: row.checkedAtMs,
-      fare: row.indicativeFareMinor,
-      status: row.status,
-      kind: "indicative",
-      source: row.source,
-      roundedUi: row.roundedUi,
-      synthetic: row.source === "synthetic",
-    })),
+    store.calendar
+      .history(provider, calendarRequest, selection, { limit: 90 })
+      .filter((row) => demo || genuinePrice(row))
+      .map((row) => ({
+        ...selection,
+        provider,
+        origin: watch.discoveryAirport,
+        destination: watch.destination,
+        checkedAtMs: row.checkedAtMs,
+        fare: row.indicativeFareMinor,
+        status: row.status,
+        kind: "indicative",
+        source: row.source,
+        roundedUi: row.roundedUi,
+        synthetic: row.source === "synthetic",
+      })),
   );
   const verified = markets.flatMap(({ provider, origin, destination }) =>
     store.history(provider, { ...request, origin, destination }, 90).flatMap(({ response, checkedAtMs }) =>

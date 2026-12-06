@@ -1,6 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import { calendarWatchSchema, FlightStore, watchWorkload } from "../src/flights/index.js";
 import { watchPriority } from "../src/flights/watch/model.js";
+import {
+  initScheduler,
+  type SchedulerMode,
+  schedulerControl,
+  schedulerLimits,
+  schedulerStatus,
+} from "../src/flights/watch/scheduler-control.js";
 import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
 import { destinationPresets, destinationWatch, importCodes } from "./destinations.js";
@@ -16,6 +23,7 @@ export class DashboardState {
     readonly demo: boolean,
     readonly clock: () => number = Date.now,
     seedSamples = demo,
+    readonly schedulerControls = false,
   ) {
     this.store = new FlightStore(file);
     this.#db = openReadWrite(file);
@@ -30,6 +38,7 @@ export class DashboardState {
         CREATE TABLE IF NOT EXISTS airfare_dashboard_notifications (id INTEGER PRIMARY KEY CHECK (id = 1), channel TEXT);
         CREATE TABLE IF NOT EXISTS airfare_dashboard_archived (watch_id TEXT PRIMARY KEY);
       `);
+      initScheduler(this.#db);
       this.store.watches.importMissing(destinationPresets);
       if (seedSamples) {
         seedDemo(this.store, this.clock());
@@ -124,6 +133,43 @@ export class DashboardState {
       .sort((a, b) => watchPriority[a.priority] - watchPriority[b.priority]);
   }
 
+  scheduler() {
+    const snapshot = schedulerStatus(this.#db, this.clock());
+    const timing = this.store.providerTiming("google-flights-passive");
+    const next = this.watches()
+      .filter(
+        (watch) =>
+          watch.enabled &&
+          !watch.archived &&
+          !watch.departureDate &&
+          watch.adults === 1 &&
+          watch.cabin === "economy" &&
+          watch.currency === "USD",
+      )
+      .map((watch) => {
+        const cursor = snapshot.upcoming.find((row) => row.watchId === watch.id);
+        return Math.max(
+          Number(cursor?.dueAtMs ?? 0),
+          cursor ? Number(cursor.lastAtMs) + schedulerLimits.routeSpacingHours[watch.priority] * 3_600_000 : 0,
+          (timing.lastCheckedAtMs ?? 0) + watch.minIntervalMs,
+        );
+      });
+    return {
+      ...snapshot,
+      controls: this.schedulerControls && !this.demo,
+      ...timing,
+      nextExecutionMs:
+        snapshot.mode === "running" && snapshot.serviceOnline && next.length
+          ? Math.max(this.clock(), Math.min(...next), snapshot.pacedUntilMs, timing.cooldownUntilMs ?? 0)
+          : null,
+    };
+  }
+
+  setSchedulerMode(mode: SchedulerMode) {
+    schedulerControl(this.#db, mode);
+    return this.scheduler();
+  }
+
   snapshot(id?: string, from?: string, selected?: { departureDate: string; returnDate: string }) {
     const now = this.clock();
     const today = day(now);
@@ -135,6 +181,7 @@ export class DashboardState {
     const costs = this.costs();
     return {
       demo: this.demo,
+      scheduler: this.scheduler(),
       now,
       today,
       from: from ?? watch?.departureDate ?? today,
@@ -143,8 +190,8 @@ export class DashboardState {
       costs,
       notifications: this.notifications(),
       workload: watch && !watch.archived && watch.enabled ? watchWorkload(watch, today) : null,
-      nextSweepDate: watch ? this.store.watches.nextSweepDate(watch) : null,
-      alerts: watches
+      nextSweepDate: watch ? this.store.watches.nextSweepDate(watch, this.demo ? "synthetic" : "live") : null,
+      alerts: (this.demo ? watches : [])
         .flatMap((row) =>
           this.store.watches.alerts(row.id).map((alert) => ({
             ...alert,
@@ -155,10 +202,19 @@ export class DashboardState {
         .sort((a, b) => b.atMs - a.atMs)
         .slice(0, 50),
       prices: watch
-        ? watchPrices(this.#db, this.store, watch, from ?? watch.departureDate ?? today, costs, now, selected)
+        ? watchPrices(
+            this.#db,
+            this.store,
+            watch,
+            from ?? watch.departureDate ?? today,
+            costs,
+            now,
+            selected,
+            this.demo,
+          )
         : null,
-      globalDeals: globalDeals(this.#db, watches, today, now),
-      ...activity(this.#db, this.store),
+      globalDeals: globalDeals(this.#db, watches, today, now, this.demo),
+      ...activity(this.#db, this.store, this.demo),
     };
   }
 }
