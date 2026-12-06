@@ -147,7 +147,10 @@ export async function simulate(store: FlightStore, watchId: string, limit: numbe
     if (signal.aborted) return { processed, stopped: "cancelled" };
     const job = store.watches
       .jobs()
-      .find(({ status, watch }) => watch.id === watchId && (status === "queued" || status === "running"));
+      .find(
+        ({ source, status, watch }) =>
+          source === "synthetic" && watch.id === watchId && (status === "queued" || status === "running"),
+      );
     if (!job) return { processed, stopped: "completed" };
     const result = await runCalendarDryRun(store, {
       calendar: job.kind === "discovery" ? [mockCalendar(job.request)] : [],

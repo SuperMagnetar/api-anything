@@ -1,6 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
-import { type CalendarRequest, calendarRequestSchema, epochDay, isoDate } from "../calendar/model.js";
+import {
+  type CalendarRequest,
+  type CalendarSource,
+  calendarRequestSchema,
+  calendarSourceSchema,
+  epochDay,
+  isoDate,
+} from "../calendar/model.js";
 import { type FlightSearchRequest, flightRequestSchema, providerIdSchema, wholeAmount } from "../model.js";
 import {
   type CalendarWatch,
@@ -13,6 +20,7 @@ import {
 type Work = { kind: "discovery"; request: CalendarRequest } | { kind: "verification"; request: FlightSearchRequest };
 export type WatchJob = Work & {
   id: number;
+  source: CalendarSource;
   sweep: string;
   watch: CalendarWatch;
   status: "queued" | "running" | "done" | "failed";
@@ -21,6 +29,7 @@ export type WatchJob = Work & {
 
 interface JobRow {
   id: number;
+  source: CalendarSource;
   sweep: string;
   kind: Work["kind"];
   request: string;
@@ -37,6 +46,7 @@ const job = (row: JobRow): WatchJob => {
   return {
     ...captured,
     id: row.id,
+    source: row.source,
     sweep: row.sweep,
     watch: calendarWatchSchema.parse(JSON.parse(row.watch)),
     status: row.status,
@@ -46,21 +56,36 @@ const job = (row: JobRow): WatchJob => {
 
 export class CalendarWatchStore {
   constructor(private readonly db: DatabaseSync) {
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS calendar_watches (id TEXT PRIMARY KEY, settings TEXT NOT NULL);
+    const jobs = `
       CREATE TABLE IF NOT EXISTS calendar_watch_jobs (
         id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL REFERENCES calendar_watches(id),
         sweep TEXT NOT NULL, kind TEXT NOT NULL, request TEXT NOT NULL, watch TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'queued', outcome TEXT, baseline INTEGER, baseline_set INTEGER NOT NULL DEFAULT 0,
-        UNIQUE (watch_id, sweep, kind, request)
+        source TEXT NOT NULL DEFAULT 'synthetic',
+        UNIQUE (watch_id, sweep, kind, request, source)
       );
-      CREATE INDEX IF NOT EXISTS calendar_watch_jobs_ready ON calendar_watch_jobs(status, id);
+    `;
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS calendar_watches (id TEXT PRIMARY KEY, settings TEXT NOT NULL);
+      ${jobs}
       CREATE TABLE IF NOT EXISTS calendar_watch_alerts (
         id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL REFERENCES calendar_watches(id),
         request TEXT NOT NULL, group_fare_minor INTEGER NOT NULL, at_ms INTEGER NOT NULL,
         UNIQUE (watch_id, request, group_fare_minor)
       );
     `);
+    this.#transaction(() => {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('calendar_watch_jobs') WHERE name = 'source'").get()) {
+        db.exec(`
+          ALTER TABLE calendar_watch_jobs RENAME TO calendar_watch_jobs_previous;
+          ${jobs}
+          INSERT INTO calendar_watch_jobs(id, watch_id, sweep, kind, request, watch, status, outcome, baseline, baseline_set)
+            SELECT id, watch_id, sweep, kind, request, watch, status, outcome, baseline, baseline_set FROM calendar_watch_jobs_previous;
+          DROP TABLE calendar_watch_jobs_previous;
+        `);
+      }
+      db.exec("CREATE INDEX IF NOT EXISTS calendar_watch_jobs_ready ON calendar_watch_jobs(status, id)");
+    });
   }
 
   #transaction<T>(work: () => T): T {
@@ -112,10 +137,12 @@ export class CalendarWatchStore {
     );
   }
 
-  nextSweepDate(watch: CalendarWatch): string | null {
+  nextSweepDate(watch: CalendarWatch, source: CalendarSource = "synthetic"): string | null {
     const row = this.db
-      .prepare("SELECT MAX(sweep) AS last FROM calendar_watch_jobs WHERE watch_id = ? AND kind = 'discovery'")
-      .get(watch.id) as { last: string | null };
+      .prepare(
+        "SELECT MAX(sweep) AS last FROM calendar_watch_jobs WHERE watch_id = ? AND kind = 'discovery' AND source = ?",
+      )
+      .get(watch.id, calendarSourceSchema.parse(source)) as { last: string | null };
     return row.last ? isoDate(Math.min(epochDay("9999-12-31"), epochDay(row.last) + watch.refreshDays)) : null;
   }
 
@@ -125,27 +152,32 @@ export class CalendarWatchStore {
     );
   }
 
-  #insert(watch: CalendarWatch, sweep: string, work: Work): number {
+  #insert(watch: CalendarWatch, sweep: string, work: Work, source: CalendarSource = "synthetic"): number {
     const row = this.db
       .prepare(`
-      INSERT INTO calendar_watch_jobs(watch_id, sweep, kind, request, watch) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(watch_id, sweep, kind, request) DO NOTHING
+      INSERT INTO calendar_watch_jobs(watch_id, sweep, kind, request, watch, source) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(watch_id, sweep, kind, request, source) DO NOTHING
     `)
-      .run(watch.id, sweep, work.kind, JSON.stringify(work.request), JSON.stringify(watch));
+      .run(watch.id, sweep, work.kind, JSON.stringify(work.request), JSON.stringify(watch), source);
     return Number(row.changes);
   }
 
-  enqueue(asOfDate: string, watchId?: string): number {
+  enqueue(
+    asOfDate: string,
+    watchId?: string,
+    options: { source?: CalendarSource; maxWindowDays?: number } = {},
+  ): number {
     const target = providerIdSchema.optional().parse(watchId);
     const sweep = z.iso.date().parse(asOfDate);
+    const source = calendarSourceSchema.parse(options.source ?? "synthetic");
     return this.#transaction(() => {
       let added = 0;
       for (const watch of this.list().sort((a, b) => watchPriority[a.priority] - watchPriority[b.priority])) {
         if (!watch.enabled || (target && watch.id !== target)) continue;
-        const next = this.nextSweepDate(watch);
+        const next = this.nextSweepDate(watch, source);
         if (next && sweep < next) continue;
-        for (const request of watchWorkload(watch, sweep).requests)
-          added += this.#insert(watch, sweep, { kind: "discovery", request });
+        for (const request of watchWorkload(watch, sweep, options.maxWindowDays).requests)
+          added += this.#insert(watch, sweep, { kind: "discovery", request }, source);
       }
       return added;
     });
@@ -155,32 +187,32 @@ export class CalendarWatchStore {
     return (this.db.prepare("SELECT * FROM calendar_watch_jobs ORDER BY id").all() as unknown as JobRow[]).map(job);
   }
 
-  claimNext(watchId?: string): WatchJob | undefined {
+  claimNext(watchId?: string, source: CalendarSource = "synthetic"): WatchJob | undefined {
     const target = providerIdSchema.optional().parse(watchId) ?? null;
     const row = this.db
       .prepare(`
       UPDATE calendar_watch_jobs SET status = 'running'
       WHERE id = (SELECT calendar_watch_jobs.id FROM calendar_watch_jobs
         JOIN calendar_watches ON calendar_watches.id = watch_id
-        WHERE status = 'queued' AND (? IS NULL OR watch_id = ?)
+        WHERE status = 'queued' AND source = ? AND (? IS NULL OR watch_id = ?)
           AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1
         ORDER BY CASE json_extract(settings, '$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END,
           calendar_watch_jobs.id LIMIT 1)
       RETURNING *
     `)
-      .get(target, target) as unknown as JobRow | undefined;
+      .get(calendarSourceSchema.parse(source), target, target) as unknown as JobRow | undefined;
     return row && job(row);
   }
 
   /** Call after acquiring the process-safe scheduler lock. */
-  recoverInterrupted(watchId?: string): number {
+  recoverInterrupted(watchId?: string, source: CalendarSource = "synthetic"): number {
     const target = providerIdSchema.optional().parse(watchId) ?? null;
     return Number(
       this.db
         .prepare(
-          "UPDATE calendar_watch_jobs SET status = 'queued' WHERE status = 'running' AND (? IS NULL OR watch_id = ?)",
+          "UPDATE calendar_watch_jobs SET status = 'queued' WHERE status = 'running' AND source = ? AND (? IS NULL OR watch_id = ?)",
         )
-        .run(target, target).changes,
+        .run(calendarSourceSchema.parse(source), target, target).changes,
     );
   }
 
@@ -188,14 +220,14 @@ export class CalendarWatchStore {
     this.db.prepare("UPDATE calendar_watch_jobs SET status = 'queued' WHERE id = ? AND status = 'running'").run(id);
   }
 
-  queuedCount(watchId?: string): number {
+  queuedCount(watchId?: string, source: CalendarSource = "synthetic"): number {
     const target = providerIdSchema.optional().parse(watchId) ?? null;
     return (
       this.db
         .prepare(
-          "SELECT COUNT(*) AS count FROM calendar_watch_jobs JOIN calendar_watches ON calendar_watches.id = watch_id WHERE status = 'queued' AND (? IS NULL OR watch_id = ?) AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1",
+          "SELECT COUNT(*) AS count FROM calendar_watch_jobs JOIN calendar_watches ON calendar_watches.id = watch_id WHERE status = 'queued' AND source = ? AND (? IS NULL OR watch_id = ?) AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1",
         )
-        .get(target, target) as { count: number }
+        .get(calendarSourceSchema.parse(source), target, target) as { count: number }
     ).count;
   }
 
@@ -237,21 +269,8 @@ export class CalendarWatchStore {
         .run(failed ? "failed" : "done", outcome, current.id);
       if (!changed.changes) throw new Error("calendar watch job is no longer running");
 
-      if (current.kind === "discovery" && !failed && comparisons.length) {
-        const { count } = this.db
-          .prepare(`
-          SELECT COUNT(*) AS count FROM calendar_watch_jobs WHERE watch_id = ? AND sweep = ? AND kind = 'verification'
-        `)
-          .get(current.watch.id, current.sweep) as { count: number };
-        let remaining = current.watch.maxComparisons - count;
-        for (const input of comparisons) {
-          if (remaining <= 0) break;
-          remaining -= this.#insert(current.watch, current.sweep, {
-            kind: "verification",
-            request: flightRequestSchema.parse(input),
-          });
-        }
-      }
+      if (current.kind === "discovery" && !failed && comparisons.length)
+        this.#queueComparisons(current.watch, current.sweep, comparisons, current.source);
       if (current.kind === "verification" && !failed && outcome === "success" && alert) {
         this.db
           .prepare(`
@@ -266,6 +285,28 @@ export class CalendarWatchStore {
           );
       }
     });
+  }
+
+  queueComparisons(watch: CalendarWatch, sweep: string, comparisons: FlightSearchRequest[], source: CalendarSource) {
+    if (!comparisons.length) return 0;
+    return this.#transaction(() =>
+      this.#queueComparisons(watch, z.iso.date().parse(sweep), comparisons, calendarSourceSchema.parse(source)),
+    );
+  }
+
+  #queueComparisons(watch: CalendarWatch, sweep: string, comparisons: FlightSearchRequest[], source: CalendarSource) {
+    const { count } = this.db
+      .prepare(`
+      SELECT COUNT(*) AS count FROM calendar_watch_jobs WHERE watch_id = ? AND sweep = ? AND kind = 'verification' AND source = ?
+    `)
+      .get(watch.id, sweep, source) as { count: number };
+    const remaining = watch.maxComparisons - count;
+    let added = 0;
+    for (const input of comparisons) {
+      if (added >= remaining) break;
+      added += this.#insert(watch, sweep, { kind: "verification", request: flightRequestSchema.parse(input) }, source);
+    }
+    return added;
   }
 
   alerts(watchId: string) {

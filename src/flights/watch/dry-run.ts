@@ -1,7 +1,12 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { discoverCalendarDeals } from "../calendar/discover.js";
-import { type CalendarResponse, syntheticCalendarProvider } from "../calendar/model.js";
-import { type FlightSearchResponse, wholeAmount } from "../model.js";
+import {
+  type CalendarProvider,
+  type CalendarResponse,
+  calendarSource,
+  syntheticCalendarProvider,
+} from "../calendar/model.js";
+import { type FlightProvider, type FlightSearchResponse, wholeAmount } from "../model.js";
 import { observeFlightSearch } from "../monitor.js";
 import { syntheticFlightProvider } from "../providers.js";
 import type { FlightStore } from "../storage.js";
@@ -22,26 +27,36 @@ export async function runCalendarDryRun(
     signal?: AbortSignal;
   },
 ) {
-  const maxJobs = wholeAmount.parse(options.maxJobs);
-  const { signal, watchId } = options;
   const calendar = { ...syntheticCalendarProvider(options.calendar), id: DRY_RUN_PROVIDER };
   const flights = { ...syntheticFlightProvider(options.flights), id: DRY_RUN_PROVIDER };
+  return runWatchJobs(store, calendar, flights, options);
+}
+
+async function runWatchJobs(
+  store: FlightStore,
+  calendar: CalendarProvider,
+  flights: FlightProvider,
+  options: { maxJobs: number; watchId?: string; signal?: AbortSignal },
+) {
+  const maxJobs = wholeAmount.parse(options.maxJobs);
+  const { signal, watchId } = options;
+  const source = calendarSource(calendar.id, calendar.source);
   const result = { queuedAtStart: 0, recovered: 0, processed: 0 };
   const lock = await store.claimProvider("calendar-watch-worker");
   if (!lock) return { ...result, stopped: "busy" as const };
   try {
-    result.recovered = store.watches.recoverInterrupted(watchId);
-    result.queuedAtStart = store.watches.queuedCount(watchId);
+    result.recovered = store.watches.recoverInterrupted(watchId, source);
+    result.queuedAtStart = store.watches.queuedCount(watchId, source);
     for (; result.processed < maxJobs; ) {
       if (signal?.aborted) return { ...result, stopped: "cancelled" as const };
-      const timing = store.providerTiming(DRY_RUN_PROVIDER);
+      const timing = store.providerTiming(calendar.id);
       if (timing.cooldownUntilMs !== null && timing.cooldownUntilMs > Date.now())
         return { ...result, stopped: "cooldown" as const, cooldownUntilMs: timing.cooldownUntilMs };
-      const job = store.watches.claimNext(watchId);
+      const job = store.watches.claimNext(watchId, source);
       if (!job) break;
       if (job.kind === "discovery") {
         const { request } = job;
-        const plan = { ...watchPlan(job.watch, job.sweep), maxCalendarSearches: 1 };
+        const plan = { ...watchPlan(job.watch, job.sweep, calendar.maxWindowDays), maxCalendarSearches: 1 };
         const boundary = store.watches.baseline(job.id, store.calendar.historyBoundary());
         const run = await discoverCalendarDeals(
           store,
@@ -71,13 +86,13 @@ export async function runCalendarDryRun(
         continue;
       }
 
-      const release = await store.claimProvider(DRY_RUN_PROVIDER);
+      const release = await store.claimProvider(flights.id);
       if (!release) {
         store.watches.defer(job.id);
         return { ...result, stopped: "busy" as const };
       }
       try {
-        const { lastCheckedAtMs, cooldownUntilMs } = store.providerTiming(DRY_RUN_PROVIDER);
+        const { lastCheckedAtMs, cooldownUntilMs } = store.providerTiming(flights.id);
         if (cooldownUntilMs !== null && cooldownUntilMs > Date.now()) {
           store.watches.defer(job.id);
           return { ...result, stopped: "cooldown" as const, cooldownUntilMs };
@@ -96,7 +111,7 @@ export async function runCalendarDryRun(
         }
         const previous = store.watches.baseline(
           job.id,
-          store.latest(DRY_RUN_PROVIDER, job.request)?.lastPrice?.groupFareMinor,
+          store.latest(flights.id, job.request)?.lastPrice?.groupFareMinor,
         );
         const observation = await observeFlightSearch(store, flights, job.request, signal);
         const { response } = observation;
@@ -113,7 +128,7 @@ export async function runCalendarDryRun(
           return {
             ...result,
             stopped: "cooldown" as const,
-            cooldownUntilMs: store.providerTiming(DRY_RUN_PROVIDER).cooldownUntilMs,
+            cooldownUntilMs: store.providerTiming(flights.id).cooldownUntilMs,
           };
         if (response.status === "unavailable") return { ...result, stopped: "unavailable" as const };
         if (signal?.aborted) return { ...result, stopped: "cancelled" as const };
@@ -121,7 +136,10 @@ export async function runCalendarDryRun(
         release();
       }
     }
-    return { ...result, stopped: store.watches.queuedCount(watchId) ? ("budget" as const) : ("completed" as const) };
+    return {
+      ...result,
+      stopped: store.watches.queuedCount(watchId, source) ? ("budget" as const) : ("completed" as const),
+    };
   } finally {
     lock();
   }

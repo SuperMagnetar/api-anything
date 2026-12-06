@@ -42,10 +42,12 @@ export const calendarQuoteSchema = z
   })
   .refine((q) => q.departureDate <= q.returnDate, "return date must follow departure");
 
+const observed = { observedAtMs: wholeAmount.optional() };
+
 export const calendarResponseSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("complete"), quotes: z.array(calendarQuoteSchema).min(1) }),
-  z.object({ status: z.literal("partial"), quotes: z.array(calendarQuoteSchema).min(1) }),
-  z.object({ status: z.literal("empty") }),
+  z.object({ ...observed, status: z.literal("complete"), quotes: z.array(calendarQuoteSchema).min(1) }),
+  z.object({ ...observed, status: z.literal("partial"), quotes: z.array(calendarQuoteSchema) }),
+  z.object({ ...observed, status: z.literal("empty") }),
   ...flightFailureSchemas,
 ]);
 
@@ -65,6 +67,7 @@ export function calendarSource(provider: string, source?: CalendarSource): Calen
 export interface CalendarProvider {
   readonly id: string;
   readonly source?: CalendarSource;
+  readonly maxWindowDays?: number;
   searchCalendar(request: CalendarRequest, signal?: AbortSignal): Promise<CalendarResponse>;
 }
 
@@ -95,7 +98,7 @@ export function normalizeCalendarResponse(request: CalendarRequest, input: unkno
     const previous = unique.get(key);
     if (!previous || quote.indicativeFareMinor < previous.indicativeFareMinor) unique.set(key, quote);
   }
-  return { status: response.status, quotes: [...unique.values()] };
+  return { ...response, quotes: [...unique.values()] };
 }
 
 export function syntheticCalendarProvider(responses: readonly CalendarResponse[]): CalendarProvider {

@@ -25,7 +25,7 @@ const envelope = z.object({
   truncated: z.boolean().optional(),
 });
 
-function operationArgs(request: CalendarRequest) {
+export function calendarOperationArgs(request: CalendarRequest) {
   const { origin, destination, adults, cabin, currency, mode } = request;
   const common = { origin, destination, adults, cabin, currency, mode };
   return request.mode === "fixed-duration"
@@ -83,7 +83,7 @@ export function authorizedCalendarProvider(
       )
         return unavailable;
 
-      const args = operationArgs(request);
+      const args = calendarOperationArgs(request);
       if (Object.keys(args).some((name) => !op.params.some((param) => param.name === name))) return unavailable;
       let sent = false;
       let refused = false;

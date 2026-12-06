@@ -5,7 +5,9 @@ import {
   type CalendarProvider,
   calendarRequestSchema,
   calendarWatchSchema,
+  manualCalendarPlan,
   runManualCalendarSearch,
+  runManualCalendarSweep,
   watchWorkload,
 } from "../src/flights/index.js";
 import { simulate } from "./demo.js";
@@ -19,7 +21,14 @@ const staticFiles = new Map([
   ["/charts.js", ["charts.js", "text/javascript; charset=utf-8"]],
   ["/forms.js", ["forms.js", "text/javascript; charset=utf-8"]],
 ]);
-const manualSchema = z.object({ watchId: watchIdSchema, window: calendarRequestSchema });
+const manualSchema = z.object({
+  watchId: watchIdSchema,
+  window: calendarRequestSchema,
+  range: z
+    .object({ from: dateSchema, through: dateSchema })
+    .refine(({ from, through }) => from <= through, "Range must be ordered.")
+    .optional(),
+});
 const sweepSchema = z.object({ watchId: watchIdSchema, maxJobs: z.number().int().min(1).max(32) });
 const enabledSchema = z.object({ watchId: watchIdSchema, enabled: z.boolean() });
 const archiveSchema = z.object({ watchId: watchIdSchema, archived: z.boolean() });
@@ -63,7 +72,10 @@ function json(response: ServerResponse, data: unknown, status = 200) {
 }
 
 export function dashboardServer(state: DashboardState, calendarProvider?: CalendarProvider) {
-  const manualProvider = state.demo ? undefined : calendarProvider;
+  const native =
+    calendarProvider?.maxWindowDays !== undefined &&
+    (calendarProvider.source === "synthetic" || calendarProvider.source === "captured");
+  const manualProvider = state.demo && !native ? undefined : calendarProvider;
   let running = false;
   const server = createServer(async (request, response) => {
     response.setHeader("Cache-Control", "no-store");
@@ -104,7 +116,14 @@ export function dashboardServer(state: DashboardState, calendarProvider?: Calend
           const returnDate = url.searchParams.get("return");
           const selected =
             departureDate || returnDate ? selectionSchema.parse({ departureDate, returnDate }) : undefined;
-          json(response, { ...state.snapshot(watch, from, selected), manualCalendarAvailable: !!manualProvider });
+          const snapshot = state.snapshot(watch, from, selected);
+          if (native && snapshot.watch && snapshot.workload)
+            snapshot.workload = watchWorkload(snapshot.watch, snapshot.today, manualProvider?.maxWindowDays);
+          json(response, {
+            ...snapshot,
+            manualCalendarAvailable: !!manualProvider,
+            ...(native ? { manualCalendarSource: manualProvider?.source } : {}),
+          });
           return;
         }
       }
@@ -143,13 +162,50 @@ export function dashboardServer(state: DashboardState, calendarProvider?: Calend
           case "/api/calendar/search": {
             if (!manualProvider)
               throw new RequestError(403, "An authorized manual calendar provider is not configured.");
-            const { watchId, window } = manualSchema.parse(await body(request));
+            const { watchId, window, range } = manualSchema.parse(await body(request));
             const watch = state.watches().find((row) => row.id === watchId && row.enabled && !row.archived);
             if (!watch) throw new RequestError(404, "Active watch not found.");
             const requested = JSON.stringify(window);
-            const windows = watchWorkload(watch, day(state.clock())).requests;
+            const today = day(state.clock());
+            const windows = watchWorkload(watch, today, manualProvider.maxWindowDays).requests;
             if (!windows.some((item) => JSON.stringify(calendarRequestSchema.parse(item)) === requested))
               throw new RequestError(400, "Choose a window from the current watch workload.");
+            if (native) {
+              const plan = manualCalendarPlan(
+                watch,
+                today,
+                window,
+                manualProvider.maxWindowDays,
+                range ?? (window.mode === "fixed-duration" ? window.departure : window.returning),
+              );
+              if (!plan) throw new RequestError(400, "Choose dates within the watch horizon and duration.");
+              const run = await runManualCalendarSweep(
+                state.store,
+                manualProvider,
+                watch,
+                plan,
+                AbortSignal.timeout(15_000),
+              );
+              const reason = run.attempts.at(-1)?.observation.response;
+              json(response, {
+                stopped: run.stopped,
+                cooldownUntilMs: run.cooldownUntilMs,
+                windows: run.attempts.length,
+                cached: run.attempts.filter((attempt) => attempt.cached).length,
+                source: manualProvider.source,
+                comparisonsQueued: run.comparisonsQueued,
+                partial: run.attempts.filter(({ observation }) => observation.response.status === "partial").length,
+                quoteCount: run.attempts.reduce(
+                  (count, { observation }) =>
+                    count + ("quotes" in observation.response ? observation.response.quotes.length : 0),
+                  0,
+                ),
+                status: reason?.status,
+                reason: reason && "reason" in reason ? reason.reason : undefined,
+              });
+              return;
+            }
+            if (range) throw new RequestError(400, "Choose a single calendar window.");
             const run = await runManualCalendarSearch(
               state.store,
               manualProvider,

@@ -130,7 +130,7 @@ function health() {
           .map(
             (row) => `<li><div><strong>${escape(row.provider)}</strong>
       <small>${cooldown(row) || `${row.kind === "calendar" ? "Calendar" : "Exact-date"} · ${dateLabel(row.checkedAtMs)}`}</small>
-      </div><div class="badges">${tag(cooldown(row) ? "rate-limited" : row.status)}${row.synthetic ? tag("synthetic") : ""}</div></li>`,
+      </div><div class="badges">${tag(cooldown(row) ? "rate-limited" : row.status)}${row.synthetic ? tag("synthetic") : row.source === "captured" ? tag("captured") : ""}</div></li>`,
           )
           .join("")}</ul>`
       : empty("No provider observations yet."),
@@ -149,7 +149,7 @@ function recent() {
       .map(
         (row) => `<tr><td><strong>${route(row.origin, row.destination)}</strong>
       <small>${row.kind === "calendar" ? "Calendar" : "Exact-date"} · ${dateLabel(row.checkedAtMs)}</small></td>
-      <td><span class="badges">${tag(row.status)}${row.synthetic ? tag("synthetic") : ""}</span></td>
+      <td><span class="badges">${tag(row.status)}${row.synthetic ? tag("synthetic") : row.source === "captured" ? tag("captured") : ""}</span></td>
       <td class="num">${count(row.elapsedMs)} ms</td></tr>`,
       )
       .join("")}</tbody></table></div>`
@@ -217,7 +217,7 @@ function queue(compact = false) {
         .slice(0, compact ? 4 : 40)
         .map(
           (job) => `<tr>
-      <td><strong>${route(job.origin, job.destination)}</strong><small>#${job.id} · ${escape(job.kind)} · Sweep ${dateLabel(job.sweep)}</small></td>
+      <td><strong>${route(job.origin, job.destination)}</strong><small>#${job.id} · ${escape(job.kind)} · Sweep ${dateLabel(job.sweep)} · ${escape(job.source)}</small></td>
       <td>Out ${dateRange(job.departureFrom, job.departureThrough)}<small>Back ${dateRange(job.returnFrom, job.returnThrough)}</small></td>
       <td>${job.minNights === job.maxNights ? job.minNights : `${job.minNights}–${job.maxNights}`} nights
         <small>${job.adults} ${job.adults === 1 ? "adult" : "adults"} · ${escape(job.cabin)}</small></td>
@@ -244,10 +244,10 @@ function workload() {
       <li><span>Maximum secondary searches</span><strong>${count(estimate.maxSecondarySearches)}</strong></li>
     </ul>`
       : empty("Select an active watch to estimate its workload."),
-    estimate && state.demo
-      ? '<button class="primary" data-simulate>Run demo sweep</button>'
-      : estimate?.requests.length && state.manualCalendarAvailable
-        ? '<button class="primary" data-manual-calendar>Manual calendar search</button>'
+    estimate?.requests.length && state.manualCalendarAvailable
+      ? '<button class="primary" data-manual-calendar>Manual calendar search</button>'
+      : estimate && state.demo
+        ? '<button class="primary" data-simulate>Run demo sweep</button>'
         : "",
   );
 }
@@ -414,8 +414,10 @@ function openEditor(watch) {
 
 function openManualCalendar() {
   const requests = state.workload.requests;
+  const native = state.manualCalendarSource;
+  const range = (request) => (request.mode === "fixed-duration" ? request.departure : request.returning);
   dialog.innerHTML = `<div class="panel-head"><div><h2 id="editor-title">Manual calendar search</h2>
-    <p>${route(state.watch.discoveryAirport, state.watch.destination)} · ${state.watch.adults} adult · ${escape(state.watch.cabin)} · ${escape(state.watch.currency)}</p>
+    <p>${route(state.watch.discoveryAirport, state.watch.destination)} · ${state.watch.adults} adult · ${escape(state.watch.cabin)} · ${escape(state.watch.currency)}${native ? ` · ${escape(native)} provider` : ""}</p>
     </div><button class="quiet" type="button" data-close>Close</button></div>
     <form class="form" id="manual-calendar-form"><label>Calendar window<select name="window">
       ${requests
@@ -428,11 +430,25 @@ function openManualCalendar() {
             }</option>`,
         )
         .join("")}
-    </select></label><div class="actions"><button class="primary" type="submit">Search one window</button></div>
+    </select></label>${
+      native
+        ? `<div class="fields">
+      <label>Window start<input name="from" type="date" value="${range(requests[0]).from}" required></label>
+      <label>Window end<input name="through" type="date" value="${range(requests[0]).through}" required></label>
+    </div>`
+        : ""
+    }
+    <div class="actions"><button class="primary" type="submit">${native ? "Search date range" : "Search one window"}</button></div>
     <p id="estimate-result" class="muted" role="status"></p></form>`;
   const form = dialog.querySelector("form");
   form.dataset.watchId = state.watch.id;
   form.dataset.windows = JSON.stringify(requests);
+  if (native)
+    form.elements.window.addEventListener("change", () => {
+      const dates = range(requests[Number(form.elements.window.value)]);
+      form.elements.from.value = dates.from;
+      form.elements.through.value = dates.through;
+    });
   dialog.showModal();
 }
 
@@ -549,19 +565,30 @@ document.addEventListener("submit", async (event) => {
       await selectWatch(saved.id);
       notify("Watch saved.");
     } else if (form.id === "manual-calendar-form") {
-      const index = Number(new FormData(form).get("window"));
+      const fields = new FormData(form);
+      const index = Number(fields.get("window"));
       const window = JSON.parse(form.dataset.windows)[index];
-      const result = await api("/api/calendar/search", { watchId: form.dataset.watchId, window });
+      const range = fields.has("from") ? { from: fields.get("from"), through: fields.get("through") } : undefined;
+      const result = await api("/api/calendar/search", { watchId: form.dataset.watchId, window, range });
       const status = (result.status ?? result.stopped).replaceAll("-", " ");
       const message = [
         status,
         result.reason?.replaceAll("-", " "),
         `${result.quoteCount} prices`,
+        result.windows !== undefined
+          ? `${result.windows} windows · ${result.cached} cached · ${result.partial} partial · ${result.comparisonsQueued} comparison jobs`
+          : "",
+        result.stopped === "budget" ? "Window budget reached" : "",
+
         result.cooldownUntilMs ? `Cooldown until ${new Date(result.cooldownUntilMs).toLocaleString()}` : "",
       ]
         .filter(Boolean)
         .join(" · ");
       dialog.querySelector("#estimate-result").textContent = message;
+      if (range && result.quoteCount) {
+        from = window.mode === "fixed-duration" ? range.from : window.departureDate;
+        pair = undefined;
+      }
       await load();
     } else if (form.id === "watch-import-form") {
       const { added, skipped } = await api("/api/watch/import", { codes: new FormData(form).get("codes") });

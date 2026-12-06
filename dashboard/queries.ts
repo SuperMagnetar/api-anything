@@ -24,6 +24,7 @@ interface PriceRow {
 
 interface Attempt {
   provider: string;
+  source: CalendarSource | null;
   kind: "calendar" | "flight";
   status: string;
   checkedAtMs: number;
@@ -33,11 +34,11 @@ interface Attempt {
 }
 
 const attempts = `
-  SELECT provider, 'calendar' AS kind, status, checked_at_ms AS checkedAtMs, elapsed_ms AS elapsedMs,
+  SELECT provider, source, 'calendar' AS kind, status, checked_at_ms AS checkedAtMs, elapsed_ms AS elapsedMs,
     json_extract(request_json, '$.origin') AS origin, json_extract(request_json, '$.destination') AS destination
     FROM calendar_runs
   UNION ALL
-  SELECT provider, 'flight' AS kind, status, checked_at_ms, elapsed_ms,
+  SELECT provider, NULL AS source, 'flight' AS kind, status, checked_at_ms, elapsed_ms,
     json_extract(request, '$.origin'), json_extract(request, '$.destination')
     FROM flight_runs JOIN flight_searches ON search_id = flight_searches.id
 `;
@@ -45,25 +46,25 @@ const attempts = `
 export function activity(db: DatabaseSync, store: FlightStore) {
   const recent = (
     db.prepare(`SELECT * FROM (${attempts}) ORDER BY checkedAtMs DESC LIMIT 20`).all() as unknown as Attempt[]
-  ).map((row) => ({ ...row, synthetic: isSynthetic(row.provider) }));
+  ).map((row) => ({ ...row, synthetic: row.source === "synthetic" || (!row.source && isSynthetic(row.provider)) }));
   const providers = (
     db
       .prepare(`
-    SELECT provider, status, kind, checkedAtMs FROM (
+    SELECT provider, source, status, kind, checkedAtMs FROM (
       SELECT *, ROW_NUMBER() OVER (PARTITION BY provider ORDER BY checkedAtMs DESC, kind) AS rank
       FROM (${attempts})
     ) WHERE rank = 1 ORDER BY provider
   `)
-      .all() as unknown as Pick<Attempt, "provider" | "status" | "kind" | "checkedAtMs">[]
+      .all() as unknown as Pick<Attempt, "provider" | "source" | "status" | "kind" | "checkedAtMs">[]
   ).map((row) => ({
     ...row,
     ...store.providerTiming(row.provider),
-    synthetic: isSynthetic(row.provider),
+    synthetic: row.source === "synthetic" || (!row.source && isSynthetic(row.provider)),
   }));
   const jobs = db
     .prepare(`
     WITH jobs AS (
-      SELECT calendar_watch_jobs.id, watch_id AS watchId, sweep, kind,
+      SELECT calendar_watch_jobs.id, watch_id AS watchId, sweep, kind, source,
         CASE WHEN status = 'queued' AND json_extract(settings, '$.enabled') = 0 THEN 'paused' ELSE status END AS status,
         outcome, COALESCE(json_extract(settings, '$.priority'), 'normal') AS priority,
         json_extract(request, '$.origin') AS origin, json_extract(request, '$.destination') AS destination,
@@ -110,9 +111,9 @@ function calendar(
     .prepare(`
     WITH prices AS (
       SELECT r.id, provider, source, departure_date AS departureDate, return_date AS returnDate,
-        checked_at_ms AS checkedAtMs, indicative_fare_minor AS fare, status, request_json,
+        COALESCE(observed_at_ms, checked_at_ms) AS checkedAtMs, checked_at_ms AS fetchedAtMs, indicative_fare_minor AS fare, status, request_json,
         ROW_NUMBER() OVER (
-          PARTITION BY provider, source, departure_date, return_date ORDER BY checked_at_ms DESC, r.id DESC
+          PARTITION BY provider, source, departure_date, return_date ORDER BY COALESCE(observed_at_ms, checked_at_ms) DESC, r.id DESC
         ) AS rank
       FROM calendar_runs r JOIN calendar_prices p ON p.run_id = r.id
       WHERE market = ? AND departure_date BETWEEN ? AND ?
@@ -124,10 +125,10 @@ function calendar(
         WHERE r.provider = prices.provider AND r.source = prices.source AND r.source <> 'unverified'
           AND r.market = ? AND r.status = 'complete'
           AND p.departure_date = prices.departureDate AND p.return_date = prices.returnDate
-          AND (r.checked_at_ms, r.id) < (prices.checkedAtMs, prices.id)
-        ORDER BY r.checked_at_ms DESC, r.id DESC LIMIT 1) AS prior,
+          AND (COALESCE(r.observed_at_ms, r.checked_at_ms), r.id) < (prices.checkedAtMs, prices.id)
+        ORDER BY COALESCE(r.observed_at_ms, r.checked_at_ms) DESC, r.id DESC LIMIT 1) AS prior,
       EXISTS(SELECT 1 FROM calendar_runs r WHERE r.provider = prices.provider AND r.source = prices.source AND r.market = ?
-        AND r.request_json = prices.request_json AND (r.checked_at_ms, r.id) > (prices.checkedAtMs, prices.id)) AS superseded
+        AND r.request_json = prices.request_json AND (r.checked_at_ms, r.id) > (prices.fetchedAtMs, prices.id)) AS superseded
     FROM prices WHERE rank = 1 ORDER BY departureDate, returnDate, provider
   `)
     .all(

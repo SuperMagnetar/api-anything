@@ -756,3 +756,40 @@ examples. They do not authorize replay of the internal endpoint or establish ZQN
 coverage. Live execution needs a supported, permitted source and a separately
 validated read-only transport that honors its access rules, pricing semantics and
 cooldowns. No live request or scheduled monitoring was enabled for this work.
+
+#### Fare Atlas manual calendar searches
+
+Start the local fixture server as above. In the same environment, start Fare Atlas
+with `npm run dashboard -- --demo --native-calendar-site calendar-synthetic`.
+Open its loopback dashboard and select the OKC–ZQN manual search for 12 nights.
+Enter April 1 through May 31, 2027 as the departure range. For the captured
+control, start a separate demo with `--native-calendar-site calendar-captured`
+and add an enabled DGO watch if needed. Use the same dates and duration. Both runs
+use one adult in economy and USD with the default watch settings.
+
+Fare Atlas calls the installed private operation in process through its calendar
+provider interface. The same SQLite observations feed the heatmap, price history
+and existing AND/OR deal evaluation. The ZQN regression stores 60 synthetic
+prices across 61 covered dates and queues 10 synthetic targeted comparisons.
+Extending the range through June 3 reuses the initial window, fetches one extra
+window and shows 63 prices. The DGO regression stores 61 captured prices with
+their original observation time, which marks the older quotes stale and prevents
+comparison jobs from those quotes. Baselines and queued jobs retain separate
+synthetic, captured and live provenance.
+
+The planner splits by the lower of the Fare Atlas 61-date limit and the provider
+limit. Each dashboard action is bounded to five windows and the watch's configured
+search allowance. Identical work shares the provider lock, and complete or empty
+windows can be reused for 15 minutes. Partial prices appear in the calendar and
+history and remain eligible for another explicit request. Deal evaluation and
+targeted comparisons require complete coverage. Persistent provider pacing and
+cooldowns still apply, and a rejected window stops the batch.
+
+Queue planning and bounded worker execution can be driven separately. The dashboard
+demo exposes explicit synthetic execution only. There is no unattended scheduler
+or captured/live comparison worker enabled. The authorized provider configuration
+retains its existing single-window manual path. The native dashboard adapter
+accepts private loopback fixture operations. Permitted live acquisition still
+requires a supported transport and provider validation before activation. Calendar
+and verification interfaces are separate from the dashboard so future route modes
+can add their own request models without changing the transport boundary.

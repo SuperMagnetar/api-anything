@@ -44,7 +44,8 @@ export class CalendarHistory {
         status TEXT NOT NULL,
         reason TEXT,
         retry_after_ms INTEGER,
-        source TEXT NOT NULL DEFAULT 'unverified'
+        source TEXT NOT NULL DEFAULT 'unverified',
+        observed_at_ms INTEGER
       );
       CREATE INDEX IF NOT EXISTS calendar_runs_provider
         ON calendar_runs(provider, checked_at_ms DESC);
@@ -67,6 +68,8 @@ export class CalendarHistory {
           UPDATE calendar_runs SET source = 'captured' WHERE provider GLOB 'captured*';
         `);
       }
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('calendar_runs') WHERE name = 'observed_at_ms'").get())
+        db.exec("ALTER TABLE calendar_runs ADD COLUMN observed_at_ms INTEGER");
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -99,13 +102,40 @@ export class CalendarHistory {
     const id = providerIdSchema.parse(provider);
     const response = normalizeCalendarResponse(request, outcome);
     const provenance = calendarSource(id, source);
+    const observedAtMs = "observedAtMs" in response ? response.observedAtMs : undefined;
     const db = this.db;
     db.exec("BEGIN IMMEDIATE");
     try {
+      if (provenance === "captured" && observedAtMs !== undefined) {
+        const existing = this.#latest(id, request, provenance);
+        if (
+          existing &&
+          "observedAtMs" in existing.response &&
+          existing.response.observedAtMs === observedAtMs &&
+          existing.response.status === response.status &&
+          (!("quotes" in existing.response) ||
+            ("quotes" in response &&
+              JSON.stringify(existing.response.quotes) ===
+                JSON.stringify(
+                  [...response.quotes].sort(
+                    (a, b) =>
+                      a.departureDate.localeCompare(b.departureDate) || a.returnDate.localeCompare(b.returnDate),
+                  ),
+                )))
+        ) {
+          db.prepare("UPDATE calendar_runs SET checked_at_ms = ?, elapsed_ms = ? WHERE id = ?").run(
+            checkedAtMs,
+            elapsedMs,
+            existing.id,
+          );
+          db.exec("COMMIT");
+          return { ...existing, checkedAtMs, elapsedMs };
+        }
+      }
       const run = db
         .prepare(`
-        INSERT INTO calendar_runs(provider, market, request_json, checked_at_ms, elapsed_ms, status, reason, retry_after_ms, source)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO calendar_runs(provider, market, request_json, checked_at_ms, elapsed_ms, status, reason, retry_after_ms, source, observed_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
         .run(
           id,
@@ -117,6 +147,7 @@ export class CalendarHistory {
           "reason" in response ? response.reason : null,
           response.status === "rate-limited" ? (response.retryAfterMs ?? null) : null,
           provenance,
+          observedAtMs ?? null,
         );
       const runId = Number(run.lastInsertRowid);
       if ("quotes" in response) {
@@ -126,7 +157,7 @@ export class CalendarHistory {
       }
       if (response.status === "rate-limited")
         recordProviderCooldown(db, id, checkedAtMs, response.retryAfterMs ?? wholeAmount.parse(defaultCooldownMs));
-      if (provenance === "live" && response.status === "unavailable" && response.reason === "access-required")
+      if (response.status === "unavailable" && response.reason === "access-required")
         recordProviderCooldown(db, id, checkedAtMs, ACCESS_COOLDOWN_MS);
       db.exec("COMMIT");
       return { id: runId, checkedAtMs, elapsedMs, response };
@@ -134,6 +165,37 @@ export class CalendarHistory {
       db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  #latest(provider: string, request: CalendarRequest, source: CalendarSource): CalendarObservation | undefined {
+    const row = this.db
+      .prepare(`
+      SELECT id, checked_at_ms AS checkedAtMs, elapsed_ms AS elapsedMs, observed_at_ms AS observedAtMs, status
+      FROM calendar_runs WHERE provider = ? AND source = ? AND request_json = ?
+      ORDER BY checked_at_ms DESC, id DESC LIMIT 1
+    `)
+      .get(provider, source, JSON.stringify(request)) as
+      | { id: number; checkedAtMs: number; elapsedMs: number; observedAtMs: number | null; status: string }
+      | undefined;
+    if (!row) return undefined;
+    const { id, checkedAtMs, elapsedMs, observedAtMs, status } = row;
+    const stamp = observedAtMs === null ? {} : { observedAtMs };
+    if (status === "empty") return { id, checkedAtMs, elapsedMs, response: { ...stamp, status } };
+    if (status !== "complete" && status !== "partial") return undefined;
+    const quotes = this.db
+      .prepare(`
+      SELECT departure_date AS departureDate, return_date AS returnDate, indicative_fare_minor AS indicativeFareMinor
+      FROM calendar_prices WHERE run_id = ? ORDER BY departure_date, return_date
+    `)
+      .all(id) as unknown as CalendarQuote[];
+    return { id, checkedAtMs, elapsedMs, response: { ...stamp, status, quotes } };
+  }
+
+  freshWindow(provider: string, input: CalendarRequest, source: CalendarSource, now: number, maxAgeMs: number) {
+    const last = this.#latest(providerIdSchema.parse(provider), calendarRequestSchema.parse(input), source);
+    if (!last || last.response.status === "partial" || now < last.checkedAtMs || now - last.checkedAtMs > maxAgeMs)
+      return undefined;
+    return last;
   }
 
   history(
@@ -155,12 +217,12 @@ export class CalendarHistory {
     const request = calendarRequestSchema.parse(input);
     return this.db
       .prepare(`
-      SELECT run_id AS runId, checked_at_ms AS checkedAtMs, status, source, departure_date AS departureDate,
+      SELECT run_id AS runId, COALESCE(observed_at_ms, checked_at_ms) AS checkedAtMs, status, source, departure_date AS departureDate,
         return_date AS returnDate, indicative_fare_minor AS indicativeFareMinor
       FROM calendar_runs JOIN calendar_prices ON run_id = calendar_runs.id
       WHERE provider = ? AND market = ? AND departure_date = ? AND return_date = ? AND run_id < ?
         AND (? = 0 OR status = 'complete') AND (? IS NULL OR source = ?)
-      ORDER BY checked_at_ms DESC, run_id DESC LIMIT ?
+      ORDER BY COALESCE(observed_at_ms, checked_at_ms) DESC, run_id DESC LIMIT ?
     `)
       .all(
         providerIdSchema.parse(provider),

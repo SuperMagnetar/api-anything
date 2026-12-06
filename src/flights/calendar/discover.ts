@@ -111,7 +111,7 @@ export function* planCalendarSearches(input: CalendarDealPlan): Generator<Calend
 }
 
 export interface CalendarDealRun {
-  attempts: { request: CalendarRequest; observation: CalendarObservation }[];
+  attempts: { request: CalendarRequest; observation: CalendarObservation; cached?: true }[];
   deals: { request: CalendarRequest; quote: CalendarQuote; previous?: CalendarPriceObservation }[];
   comparisonQueue: FlightSearchRequest[];
   stopped: "completed" | "budget" | "cooldown" | "cancelled" | "unavailable" | "busy";
@@ -144,6 +144,7 @@ export async function discoverCalendarDeals(
   input: CalendarDealPlan,
   signal?: AbortSignal,
   historyBeforeRunId?: number,
+  options?: { cacheAgeMs: number },
 ): Promise<CalendarDealRun> {
   const plan = normalize(input);
   const source = calendarSource(provider.id, provider.source);
@@ -153,30 +154,39 @@ export async function discoverCalendarDeals(
   if (!release) return { ...result, stopped: "busy" };
   try {
     const queued = new Set<string>();
-    for (const { request, rule } of searches(plan)) {
+    for (const { request: input, rule } of searches(plan)) {
+      const request = calendarRequestSchema.parse(input);
       const timing = store.providerTiming(provider.id);
       if (timing.cooldownUntilMs !== null && timing.cooldownUntilMs > Date.now()) {
         return { ...result, stopped: "cooldown", cooldownUntilMs: timing.cooldownUntilMs };
       }
       if (result.attempts.length >= plan.maxCalendarSearches) return { ...result, stopped: "budget" };
-      const delay = timing.lastCheckedAtMs === null ? 0 : timing.lastCheckedAtMs + plan.minIntervalMs - Date.now();
-      if (delay > 0) {
-        try {
-          await sleep(delay, undefined, { signal });
-        } catch (error) {
-          if (!signal?.aborted) throw error;
+      const cached =
+        options && store.calendar.freshWindow(provider.id, request, source, Date.now(), options.cacheAgeMs);
+      let observation: CalendarObservation;
+      if (cached) {
+        observation = cached;
+      } else {
+        const delay = timing.lastCheckedAtMs === null ? 0 : timing.lastCheckedAtMs + plan.minIntervalMs - Date.now();
+        if (delay > 0) {
+          try {
+            await sleep(delay, undefined, { signal });
+          } catch (error) {
+            if (!signal?.aborted) throw error;
+          }
         }
+        if (signal?.aborted) return { ...result, stopped: "cancelled" };
+        const started = performance.now();
+        const response = await fetchCalendar(provider, request, signal);
+        observation = store.calendar.record(provider.id, request, response, {
+          checkedAtMs: Date.now(),
+          elapsedMs: Math.round(performance.now() - started),
+          defaultCooldownMs: plan.defaultCooldownMs,
+          source,
+        });
       }
-      if (signal?.aborted) return { ...result, stopped: "cancelled" };
-      const started = performance.now();
-      const response = await fetchCalendar(provider, calendarRequestSchema.parse(request), signal);
-      const observation = store.calendar.record(provider.id, request, response, {
-        checkedAtMs: Date.now(),
-        elapsedMs: Math.round(performance.now() - started),
-        defaultCooldownMs: plan.defaultCooldownMs,
-        source,
-      });
-      result.attempts.push({ request, observation });
+      const { response } = observation;
+      result.attempts.push({ request, observation, ...(cached ? { cached: true as const } : {}) });
       if (response.status === "rate-limited")
         return {
           ...result,
@@ -195,7 +205,11 @@ export async function discoverCalendarDeals(
           ...(until && until > observation.checkedAtMs ? { cooldownUntilMs: until } : {}),
         };
       }
-      if (response.status !== "complete") continue;
+      if (
+        response.status !== "complete" ||
+        (options && Date.now() - (response.observedAtMs ?? observation.checkedAtMs) >= 86_400_000)
+      )
+        continue;
       for (const quote of response.quotes) {
         const previous =
           source === "unverified"

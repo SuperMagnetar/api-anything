@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { authorizedCalendarProvider } from "../src/flights/index.js";
+import { authorizedCalendarProvider, nativeCalendarProvider } from "../src/flights/index.js";
 import { dashboardServer } from "./server.js";
 import { DashboardState } from "./state.js";
 
@@ -11,20 +11,22 @@ const { values } = parseArgs({
     demo: { type: "boolean" },
     db: { type: "string" },
     port: { type: "string", default: "8788" },
+    "native-calendar-site": { type: "string" },
     "authorized-calendar-site": { type: "string" },
   },
 });
 const port = Number(values.port);
 const calendarSite = values["authorized-calendar-site"];
+const nativeSite = values["native-calendar-site"];
 if (
-  (values.demo && calendarSite) ||
+  (calendarSite && (values.demo || nativeSite)) ||
   (!values.demo && !values.db) ||
   !Number.isInteger(port) ||
   port < 1 ||
   port > 65_535
 ) {
   console.error(
-    "Usage: npm run dashboard -- --demo [--db PATH] | --db PATH [--port 8788] [--authorized-calendar-site SITE]",
+    "Usage: npm run dashboard -- --demo [--db PATH] | --db PATH [--port 8788] [--native-calendar-site SITE | --authorized-calendar-site SITE]",
   );
   process.exit(2);
 }
@@ -33,7 +35,11 @@ const temporary = values.demo && !values.db ? mkdtempSync(join(tmpdir(), "airfar
 try {
   const file = temporary ? join(temporary, "demo.sqlite") : resolve(values.db!);
   if (!temporary && !statSync(file).isFile()) throw Error("Select an existing FlightStore SQLite file.");
-  const calendarProvider = calendarSite ? authorizedCalendarProvider(calendarSite) : undefined;
+  const calendarProvider = nativeSite
+    ? nativeCalendarProvider(nativeSite)
+    : calendarSite
+      ? authorizedCalendarProvider(calendarSite)
+      : undefined;
   const state = new DashboardState(file, Boolean(values.demo), Date.now, Boolean(temporary));
   const server = dashboardServer(state, calendarProvider);
   const close = () =>

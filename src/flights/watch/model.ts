@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type CalendarDealPlan, planCalendarSearches } from "../calendar/discover.js";
-import { type CalendarRequest, epochDay, isoDate } from "../calendar/model.js";
+import { CALENDAR_WINDOW_DAYS, type CalendarRequest, epochDay, isoDate } from "../calendar/model.js";
 import { flightRequestSchema, providerIdSchema, wholeAmount } from "../model.js";
 import { fareThresholdSchema } from "../thresholds.js";
 
@@ -62,10 +62,15 @@ export function watchComparisonRoutes(watch: CalendarWatch) {
   );
 }
 
-export function watchPlan(watch: CalendarWatch, asOfDate: string): CalendarDealPlan {
+export function watchPlan(
+  watch: CalendarWatch,
+  asOfDate: string,
+  maxWindowDays = CALENDAR_WINDOW_DAYS,
+): CalendarDealPlan {
   const start = z.iso.date().parse(asOfDate);
   const end = isoDate(Math.min(epochDay("9999-12-31"), epochDay(start) + watch.bookingHorizonDays));
   const common = {
+    windowDays: Math.min(maxWindowDays, CALENDAR_WINDOW_DAYS),
     rules: [
       {
         route: { origin: watch.discoveryAirport, destination: watch.destination },
@@ -90,12 +95,12 @@ export function watchPlan(watch: CalendarWatch, asOfDate: string): CalendarDealP
     : { ...common, mode: "fixed-duration", departure: { from: start, through: end } };
 }
 
-export function watchWorkload(input: CalendarWatchInput, asOfDate: string) {
+export function watchWorkload(input: CalendarWatchInput, asOfDate: string, maxWindowDays?: number) {
   const watch = calendarWatchSchema.parse(input);
   let windows = 0;
   let datePairs = 0;
   const requests: CalendarRequest[] = [];
-  for (const request of planCalendarSearches(watchPlan(watch, asOfDate))) {
+  for (const request of planCalendarSearches(watchPlan(watch, asOfDate, maxWindowDays))) {
     windows++;
     if (!watch.enabled || requests.length >= watch.maxCalendarSearches) continue;
     requests.push(request);
