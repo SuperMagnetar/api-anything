@@ -29,6 +29,7 @@ export interface CalendarPriceObservation extends CalendarQuote {
   checkedAtMs: number;
   status: "complete" | "partial";
   source: CalendarSource;
+  roundedUi: number;
 }
 
 export class CalendarHistory {
@@ -70,6 +71,8 @@ export class CalendarHistory {
       }
       if (!db.prepare("SELECT 1 FROM pragma_table_info('calendar_runs') WHERE name = 'observed_at_ms'").get())
         db.exec("ALTER TABLE calendar_runs ADD COLUMN observed_at_ms INTEGER");
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('calendar_runs') WHERE name = 'rounded_ui'").get())
+        db.exec("ALTER TABLE calendar_runs ADD COLUMN rounded_ui INTEGER NOT NULL DEFAULT 0");
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -91,11 +94,13 @@ export class CalendarHistory {
       elapsedMs,
       defaultCooldownMs = DEFAULT_FLIGHT_COOLDOWN_MS,
       source,
+      roundedUi = false,
     }: {
       checkedAtMs: number;
       elapsedMs: number;
       defaultCooldownMs?: number;
       source?: CalendarSource;
+      roundedUi?: boolean;
     },
   ): CalendarObservation {
     const request = calendarRequestSchema.parse(input);
@@ -106,12 +111,14 @@ export class CalendarHistory {
     const db = this.db;
     db.exec("BEGIN IMMEDIATE");
     try {
-      if (provenance === "captured" && observedAtMs !== undefined) {
-        const existing = this.#latest(id, request, provenance);
+      if ((roundedUi || provenance === "captured") && observedAtMs !== undefined) {
+        const existing = this.#latest(id, request, provenance, roundedUi);
         if (
           existing &&
           "observedAtMs" in existing.response &&
-          existing.response.observedAtMs === observedAtMs &&
+          (roundedUi
+            ? existing.checkedAtMs <= checkedAtMs && checkedAtMs - existing.checkedAtMs <= 15 * 60_000
+            : existing.response.observedAtMs === observedAtMs) &&
           existing.response.status === response.status &&
           (!("quotes" in existing.response) ||
             ("quotes" in response &&
@@ -123,6 +130,10 @@ export class CalendarHistory {
                   ),
                 )))
         ) {
+          if (roundedUi) {
+            db.exec("COMMIT");
+            return existing;
+          }
           db.prepare("UPDATE calendar_runs SET checked_at_ms = ?, elapsed_ms = ? WHERE id = ?").run(
             checkedAtMs,
             elapsedMs,
@@ -134,8 +145,8 @@ export class CalendarHistory {
       }
       const run = db
         .prepare(`
-        INSERT INTO calendar_runs(provider, market, request_json, checked_at_ms, elapsed_ms, status, reason, retry_after_ms, source, observed_at_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO calendar_runs(provider, market, request_json, checked_at_ms, elapsed_ms, status, reason, retry_after_ms, source, observed_at_ms, rounded_ui)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
         .run(
           id,
@@ -148,6 +159,7 @@ export class CalendarHistory {
           response.status === "rate-limited" ? (response.retryAfterMs ?? null) : null,
           provenance,
           observedAtMs ?? null,
+          Number(roundedUi),
         );
       const runId = Number(run.lastInsertRowid);
       if ("quotes" in response) {
@@ -167,14 +179,19 @@ export class CalendarHistory {
     }
   }
 
-  #latest(provider: string, request: CalendarRequest, source: CalendarSource): CalendarObservation | undefined {
+  #latest(
+    provider: string,
+    request: CalendarRequest,
+    source: CalendarSource,
+    roundedUi = false,
+  ): CalendarObservation | undefined {
     const row = this.db
       .prepare(`
       SELECT id, checked_at_ms AS checkedAtMs, elapsed_ms AS elapsedMs, observed_at_ms AS observedAtMs, status
-      FROM calendar_runs WHERE provider = ? AND source = ? AND request_json = ?
+      FROM calendar_runs WHERE provider = ? AND source = ? AND request_json = ? AND rounded_ui = ?
       ORDER BY checked_at_ms DESC, id DESC LIMIT 1
     `)
-      .get(provider, source, JSON.stringify(request)) as
+      .get(provider, source, JSON.stringify(request), Number(roundedUi)) as
       | { id: number; checkedAtMs: number; elapsedMs: number; observedAtMs: number | null; status: string }
       | undefined;
     if (!row) return undefined;
@@ -205,11 +222,13 @@ export class CalendarHistory {
     {
       limit = 100,
       completeOnly = false,
+      preciseOnly = false,
       beforeRunId = Number.MAX_SAFE_INTEGER,
       source,
     }: {
       limit?: number;
       completeOnly?: boolean;
+      preciseOnly?: boolean;
       beforeRunId?: number;
       source?: CalendarSource;
     } = {},
@@ -217,11 +236,11 @@ export class CalendarHistory {
     const request = calendarRequestSchema.parse(input);
     return this.db
       .prepare(`
-      SELECT run_id AS runId, COALESCE(observed_at_ms, checked_at_ms) AS checkedAtMs, status, source, departure_date AS departureDate,
+      SELECT run_id AS runId, COALESCE(observed_at_ms, checked_at_ms) AS checkedAtMs, status, source, rounded_ui AS roundedUi, departure_date AS departureDate,
         return_date AS returnDate, indicative_fare_minor AS indicativeFareMinor
       FROM calendar_runs JOIN calendar_prices ON run_id = calendar_runs.id
       WHERE provider = ? AND market = ? AND departure_date = ? AND return_date = ? AND run_id < ?
-        AND (? = 0 OR status = 'complete') AND (? IS NULL OR source = ?)
+        AND (? = 0 OR status = 'complete') AND (? = 0 OR rounded_ui = 0) AND (? IS NULL OR source = ?)
       ORDER BY COALESCE(observed_at_ms, checked_at_ms) DESC, run_id DESC LIMIT ?
     `)
       .all(
@@ -231,6 +250,7 @@ export class CalendarHistory {
         dates.returnDate,
         wholeAmount.parse(beforeRunId),
         Number(completeOnly),
+        Number(preciseOnly),
         source ? calendarSourceSchema.parse(source) : null,
         source ?? null,
         wholeAmount.parse(limit),

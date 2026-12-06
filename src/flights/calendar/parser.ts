@@ -32,6 +32,7 @@ export function parseCalendarResponse(
     minorUnitsPerMajor,
     onDate,
     onTerminal,
+    onRpcFailure,
   }: {
     status: number;
     body: string;
@@ -41,6 +42,7 @@ export function parseCalendarResponse(
     minorUnitsPerMajor?: number;
     onDate?: (date: string) => void;
     onTerminal?: () => void;
+    onRpcFailure?: (failure: CalendarResponse) => void;
   },
 ): CalendarResponse {
   const request = calendarRequestSchema.parse(input);
@@ -80,6 +82,7 @@ export function parseCalendarResponse(
         if (code === 8) return rate(headers);
         if (code === 7 || code === 16) return { status: "unavailable", reason: "access-required" } as const;
         failure = code === 1 ? { status: "cancelled" } : { status: "transient-failure", reason: "provider-error" };
+        onRpcFailure?.(failure);
         continue;
       }
       let payload: unknown;

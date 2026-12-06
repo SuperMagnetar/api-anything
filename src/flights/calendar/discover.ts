@@ -216,6 +216,7 @@ export async function discoverCalendarDeals(
             ? undefined
             : store.calendar.history(provider.id, request, quote, {
                 completeOnly: true,
+                preciseOnly: true,
                 source,
                 beforeRunId: Math.min(observation.id, historyBeforeRunId ?? observation.id),
                 limit: 1,

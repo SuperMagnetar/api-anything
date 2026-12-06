@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { heatmap } from "../dashboard/public/charts.js";
 import { DashboardState } from "../dashboard/state.ts";
 import { calendarFromBody, calendarRequestFromForm } from "../examples/passive-calendar.mjs";
+import { calendarFromDom } from "../examples/passive-calendar-dom.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
 
 test("passive calendar preserves exact 12-night pairs, coverage and dashboard history", () => {
@@ -178,5 +179,73 @@ test("passive discovery joins manual coverage, reuses completed evidence and iso
     );
   } finally {
     state.close();
+  }
+});
+
+test("DOM fallback needs fresh, corroborated prices and preserves precision and queue coverage", () => {
+  const now = Date.parse("2026-12-06");
+  const dir = mkdtempSync(join(tmpdir(), "calendar-dom-test-"));
+  const state = new DashboardState(join(dir, "test.sqlite"), true, () => now, true);
+  const departure = { from: "2027-04-01", through: "2027-04-02" };
+  const controls = { origin: "OKC", destination: "ZQN", adults: 1, cabin: "economy", currency: "USD", nights: 12 };
+  const request = { ...controls, mode: "fixed-duration", departure };
+  const earlier = { ...controls, prices: [] };
+  const displayed = {
+    ...controls,
+    prices: [
+      ["2027-04-01", 89000],
+      ["2027-04-02", 92000],
+    ],
+  };
+  const evidence = [{ departureDate: "2027-04-01", returnDate: "2027-04-13", indicativeFareMinor: 88990 }];
+  try {
+    assert.equal(calendarFromDom(request, earlier, { ...displayed, destination: "AKL" }, evidence, now), undefined);
+    assert.equal(calendarFromDom(request, earlier, { ...displayed, nights: 11 }, evidence, now), undefined);
+    assert.equal(calendarFromDom(request, earlier, { ...displayed, currency: "EUR" }, evidence, now), undefined);
+    assert.equal(calendarFromDom(request, earlier, displayed, [], now), undefined);
+    assert.equal(calendarFromDom(request, displayed, displayed, evidence, now), undefined);
+    assert.equal(
+      calendarFromDom(request, earlier, { ...displayed, prices: [["2027-04-01", 79000]] }, evidence, now),
+      undefined,
+    );
+    const provider = "google-flights-passive";
+    const pending = state.store.watches.queuePassiveWindow("okc-zqn", request, provider, now);
+    const partial = calendarFromDom(
+      request,
+      earlier,
+      { ...displayed, prices: displayed.prices.slice(0, 1) },
+      evidence,
+      now,
+    );
+    assert.equal(partial.response.status, "partial");
+    const options = { source: "live", roundedUi: true, checkedAtMs: now, elapsedMs: 20 };
+    const first = state.store.calendar.record(provider, request, partial.response, options);
+    const repeated = state.store.calendar.record(provider, request, partial.response, {
+      ...options,
+      checkedAtMs: now + 1,
+    });
+    assert.equal(repeated.id, first.id);
+    assert.equal(repeated.checkedAtMs, now);
+    assert.deepEqual(state.store.watches.matchPassiveCalendar(first.id, partial.coveredDates)[0].missing, [
+      "2027-04-02",
+    ]);
+    const full = calendarFromDom(request, earlier, displayed, evidence, now);
+    const saved = state.store.calendar.record(provider, request, full.response, options);
+    assert.deepEqual(state.store.watches.matchPassiveCalendar(saved.id, full.coveredDates)[0].missing, []);
+    assert.equal(state.store.watches.jobs().find((job) => job.id === pending.jobId).outcome, "complete 2/2");
+    assert.match(heatmap(state.snapshot("okc-zqn", departure.from)), />UI<\/small>/);
+    state.store.calendar.record(
+      provider,
+      request,
+      { status: "partial", quotes: evidence },
+      { ...options, roundedUi: false },
+    );
+    const view = state.snapshot("okc-zqn", departure.from, { departureDate: "2027-04-01", returnDate: "2027-04-13" });
+    assert.match(heatmap(view), /data-pair="2027-04-01\/2027-04-13"\s+[^>]+>\$890<small[^>]+>LIVE/);
+    assert.ok(view.prices.history.some((entry) => entry.roundedUi === 1));
+    assert.ok(view.prices.history.some((entry) => entry.roundedUi === 0));
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

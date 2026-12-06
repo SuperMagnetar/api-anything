@@ -1064,3 +1064,42 @@ protocol alone would not isolate the application error. No HTTP/2 arm was
 run. A meaningful comparison would need matched requests in equivalent
 browser sessions and separate accounting for frontend aborts and
 provider-level errors. No independent route configuration was enabled.
+
+#### Hybrid calendar collection
+
+Set `API_ANYTHING_CALENDAR_DOM=1` on the passive collector to enable CDP
+buffering and a read-only fallback for the visible calendar. Network responses
+remain preferred. The fallback runs only after an uncached HTTP 200
+`ERR_ABORTED` whose buffered response contains usable pricing frames and no
+reported provider restriction or RPC failure. A rate or access response
+continues through the existing cooldown handler. The fallback neither
+navigates nor triggers requests.
+
+The observer requires a snapshot from before response headers, and compares it
+with the rendered calendar after the abort. Both snapshots must agree with the
+request on airport codes, round trip, one Economy passenger, USD, and fixed
+duration. It discards the snapshot if another matching request or navigation
+intervenes. It accepts only changed, whole-dollar price cells inside the
+request window and requires agreement with at least one corresponding
+network quote after rounding. Blank cells do not count toward coverage.
+Return dates use the validated date difference. Unchanged or duplicate
+rounded observations do not acquire a new observation timestamp.
+
+SQLite stores rounded UI observations separately from precise quotes using
+`rounded_ui`. Fare Atlas marks them UI, keeps their history separate, and
+prefers network prices for the same date pair. Rounded prices are excluded
+from precise discount baselines and deal detection. Checked dates can satisfy
+a matching genuine queue job only when its full window has been covered.
+The fallback does not support flexible returns or infer missing metadata.
+
+The existing Chromium tab was inspected without navigation. It showed
+OKC–ZQN, one passenger, Economy, USD, 10 days, and zero visible prices. The
+new reader correctly returned no prices. The two previously observed
+363-byte bodies were separate requests. The June–July response was recorded
+as unclassified invalid data before detailed failure reporting was added.
+The July–August response was classified as a provider error. Both reached
+`loadingFinished`, so neither is a DOM fallback candidate. No historical
+data was reconstructed from a stale screen. A local Chromium fixture verified
+date and rounded-price extraction, and regressions exercise attribution,
+deduplication, precision, and partial and complete queue coverage. No new
+external requests or independent route initiation occurred during this work.

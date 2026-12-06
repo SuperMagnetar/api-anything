@@ -6,6 +6,7 @@ import { calendarRequestSchema, epochDay, MAX_PASSIVE_CALENDAR_DAYS } from "../s
 import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
 import { FlightStore } from "../src/flights/storage.ts";
 import { claim } from "../src/lock.ts";
+import { calendarFromDom, readCalendarDom } from "./passive-calendar-dom.mjs";
 
 const picker = "/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetCalendarPicker";
 const limit = 1_048_576;
@@ -44,6 +45,7 @@ export function calendarRequestFromForm(form, currency) {
 export function calendarFromBody(request, body, observedAtMs, requireTerminal = false, onFailure, headers) {
   const seen = new Set();
   let terminal = false;
+  let rpcFailure;
   const result = parseCalendarResponse(request, {
     status: 200,
     body,
@@ -52,11 +54,15 @@ export function calendarFromBody(request, body, observedAtMs, requireTerminal = 
       terminal = true;
     },
     headers,
+    onRpcFailure: (failure) => {
+      rpcFailure = failure;
+    },
   });
   if (result.status !== "complete" && result.status !== "partial" && result.status !== "empty") {
     onFailure?.(result);
     return;
   }
+  if (rpcFailure) onFailure?.(rpcFailure);
   if (requireTerminal && !terminal) return;
   const dates = request.mode === "fixed-duration" ? request.departure : request.returning;
   const expected = epochDay(dates.through) - epochDay(dates.from) + 1;
@@ -66,6 +72,7 @@ export function calendarFromBody(request, body, observedAtMs, requireTerminal = 
     covered: seen.size,
     coveredDates: [...seen],
     framesComplete: result.status !== "partial",
+    terminal,
     expected,
   };
 }
@@ -83,7 +90,8 @@ async function collect(db, currency) {
   let store;
   let session;
   const trace = process.env.API_ANYTHING_CALENDAR_TRACE === "1";
-  const stream = process.env.API_ANYTHING_CALENDAR_STREAM === "1";
+  const dom = process.env.API_ANYTHING_CALENDAR_DOM === "1";
+  const stream = dom || process.env.API_ANYTHING_CALENDAR_STREAM === "1";
   let sequence = 0;
   const diagnostic = (event, fields = {}) => {
     if (trace) console.log(JSON.stringify({ event, atMs: Date.now(), ...fields }));
@@ -105,6 +113,38 @@ async function collect(db, currency) {
       store.calendar.record(provider, request, failure, { source: "live", checkedAtMs, elapsedMs });
   }
 
+  const snapshot = () =>
+    send("Runtime.evaluate", { expression: `(${readCalendarDom.toString()})()`, returnByValue: true }, session).then(
+      ({ result }) => result?.value,
+      () => undefined,
+    );
+
+  async function saveDomFallback(row, networkQuotes, elapsedMs) {
+    if (!dom || !row.before || row.traceId !== sequence || !networkQuotes?.length) return;
+    const request = await row.request;
+    const after = await snapshot();
+    const now = Date.now();
+    if (row.traceId !== sequence || (store.providerTiming(provider).cooldownUntilMs ?? 0) > now) return;
+    const parsed = calendarFromDom(request, row.before, after, networkQuotes, now);
+    if (!parsed) return;
+    const saved = store.calendar.record(provider, request, parsed.response, {
+      source: "live",
+      roundedUi: true,
+      checkedAtMs: now,
+      elapsedMs,
+    });
+    const jobs = store.watches.matchPassiveCalendar(saved.id, parsed.coveredDates);
+    console.log(
+      JSON.stringify({
+        outcome: parsed.response.status,
+        roundedUi: true,
+        runId: saved.id,
+        covered: parsed.coveredDates.length,
+        jobs,
+      }),
+    );
+  }
+
   async function saveBody(row, text, elapsedMs, report, requireTerminal = false) {
     const request = await row.request;
     if (!request) return;
@@ -115,14 +155,14 @@ async function collect(db, currency) {
       request,
       text,
       observedAtMs,
-      requireTerminal,
+      false,
       (result) => {
         failure = result;
         recordRestriction(request, result, checkedAtMs, elapsedMs);
       },
       row.retryAfter,
     );
-    if (!parsed || (requireTerminal && parsed.response.status === "partial")) {
+    if (!parsed || (requireTerminal && (!parsed.terminal || parsed.response.status === "partial"))) {
       console.log(
         JSON.stringify({
           ...report,
@@ -130,6 +170,7 @@ async function collect(db, currency) {
           reason: failure?.reason,
         }),
       );
+      if (requireTerminal && parsed && !failure) await saveDomFallback(row, parsed.response.quotes, elapsedMs);
       return;
     }
     const { response, covered, expected } = parsed;
@@ -160,7 +201,8 @@ async function collect(db, currency) {
   }
 
   async function event(method, p) {
-    if (method === "Page.frameNavigated" && !p.frame.parentId) {
+    if (method === "Page.navigatedWithinDocument" || (method === "Page.frameNavigated" && !p.frame.parentId)) {
+      sequence++;
       diagnostic("main-frame-commit");
       return;
     }
@@ -187,7 +229,13 @@ async function collect(db, currency) {
             )
           : Promise.resolve(calendarRequestFromForm(p.request.postData, currency));
       const traceId = ++sequence;
-      requests.set(id, { request, start: p.timestamp, wall: p.wallTime, traceId, bodyBytes: 0, chunks: 0 });
+      const row = { request, start: p.timestamp, wall: p.wallTime, traceId, bodyBytes: 0, chunks: 0 };
+      requests.set(id, row);
+      if (dom) {
+        void snapshot().then((view) => {
+          if (row.traceId === sequence && !row.bodyBytes && !row.status) row.before = view;
+        });
+      }
       diagnostic("calendar-request", { traceId });
       return;
     }
@@ -234,7 +282,7 @@ async function collect(db, currency) {
       console.log(
         JSON.stringify({ outcome: p.canceled ? "cancelled" : "failed", status: row.status, protocol: row.protocol }),
       );
-      if (p.canceled && p.errorText === "net::ERR_ABORTED") {
+      if (p.canceled && p.errorText === "net::ERR_ABORTED" && !row.cached && row.status === 200) {
         const text = await bufferedBody(row);
         if (text !== undefined) {
           await saveBody(
@@ -313,7 +361,7 @@ async function collect(db, currency) {
     if (tabs.length !== 1) throw Error("Use a dedicated Chromium profile with exactly one open tab.");
     ({ sessionId: session } = await send("Target.attachToTarget", { targetId: tabs[0].targetId, flatten: true }));
     store = new FlightStore(db);
-    if (trace) await send("Page.enable", {}, session);
+    if (trace || dom) await send("Page.enable", {}, session);
     await send(
       "Network.enable",
       { maxTotalBufferSize: limit * 4, maxResourceBufferSize: limit, maxPostDataSize: 65_536 },

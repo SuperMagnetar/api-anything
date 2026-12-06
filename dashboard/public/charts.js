@@ -20,7 +20,9 @@ export const sourceLabel = (row) =>
   row.synthetic
     ? "synthetic"
     : row.source === "live"
-      ? "observed live"
+      ? row.roundedUi
+        ? "observed live · rounded UI"
+        : "observed live"
       : row.source === "captured"
         ? "captured"
         : row.source;
@@ -44,6 +46,7 @@ export function heatmap(state, navigation = false) {
   const best = new Map();
   const quality = (cell) =>
     Number(cell.source !== "live" && cell.source !== "captured") * 16 +
+    Number(Boolean(cell.roundedUi)) * 8 +
     Number(cell.stale) * 4 +
     Number(cell.status === "partial") * 2 +
     Number(cell.synthetic);
@@ -95,7 +98,7 @@ export function heatmap(state, navigation = false) {
             .join(" · ");
           return `<td><button class="cell" style="--level:${heat[tier]};color:#f2f7f4" title="${escape(title)}"
         aria-label="${escape(title)}" aria-pressed="${selected}" data-pair="${date}/${escape(cell.returnDate)}"
-        data-partial="${cell.status === "partial"}" data-stale="${cell.stale}" data-source="${escape(cell.source)}">${escape(fare)}<small class="cell-source" aria-hidden="true">${cell.source === "live" ? "LIVE" : cell.source === "captured" ? "CAP" : cell.synthetic ? "SIM" : "?"}</small></button></td>`;
+        data-partial="${cell.status === "partial"}" data-stale="${cell.stale}" data-source="${escape(cell.source)}">${escape(fare)}<small class="cell-source" aria-hidden="true">${cell.roundedUi ? "UI" : cell.source === "live" ? "LIVE" : cell.source === "captured" ? "CAP" : cell.synthetic ? "SIM" : "?"}</small></button></td>`;
         })
         .join("")}</tr>`;
     })
@@ -104,7 +107,7 @@ export function heatmap(state, navigation = false) {
     ? `<div class="legend">Lower fare ${heat
         .map((color) => `<span class="swatch" style="--level:${color}"></span>`)
         .join("")} Higher fare
-    · LIVE: observed live · CAP: imported capture · SIM: synthetic · ?: unverified · Dashed: partial · Faded: stale</div>`
+    · LIVE: network · UI: rounded calendar price · CAP: imported capture · SIM: synthetic · ?: unverified · Dashed: partial · Faded: stale</div>`
     : empty("No observed prices in this window.");
   const table = `<div class="scroll heat-scroll" tabindex="0" aria-label="Fare calendar by trip length"><table class="heat"><thead><tr><th scope="col">Nights</th>${header}</tr></thead><tbody>${data}</tbody></table></div>`;
   return panel(
@@ -119,7 +122,7 @@ const palette = ["#76dcae", "#92b5f5", "#f1bf80", "#c9a4ec", "#ed9e9e", "#72d4d8
 function seriesFor(history) {
   const series = new Map();
   for (const point of history) {
-    const key = `${point.origin} → ${point.destination} ${point.kind} · ${point.synthetic ? "synthetic" : point.source ? `${point.provider} (${point.source})` : point.provider}${point.status === "partial" ? " · partial" : ""}`;
+    const key = `${point.origin} → ${point.destination} ${point.kind} · ${point.synthetic ? "synthetic" : point.source ? `${point.provider} (${point.source})` : point.provider}${point.roundedUi ? " · rounded UI" : ""}${point.status === "partial" ? " · partial" : ""}`;
     if (!series.has(key)) series.set(key, []);
     series.get(key).push(point);
   }

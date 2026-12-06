@@ -13,6 +13,7 @@ import { type AirportCost, duration, isSynthetic, offset, staleAfterMs, windowDa
 interface PriceRow {
   provider: string;
   source: CalendarSource;
+  roundedUi: number;
   departureDate: string;
   returnDate: string;
   checkedAtMs: number;
@@ -111,10 +112,10 @@ function calendar(
   const rows = db
     .prepare(`
     WITH prices AS (
-      SELECT r.id, provider, source, departure_date AS departureDate, return_date AS returnDate,
+      SELECT r.id, provider, source, rounded_ui AS roundedUi, departure_date AS departureDate, return_date AS returnDate,
         COALESCE(observed_at_ms, checked_at_ms) AS checkedAtMs, checked_at_ms AS fetchedAtMs, indicative_fare_minor AS fare, status, request_json,
         ROW_NUMBER() OVER (
-          PARTITION BY provider, source, departure_date, return_date ORDER BY COALESCE(observed_at_ms, checked_at_ms) DESC, r.id DESC
+          PARTITION BY provider, source, rounded_ui, departure_date, return_date ORDER BY COALESCE(observed_at_ms, checked_at_ms) DESC, r.id DESC
         ) AS rank
       FROM calendar_runs r JOIN calendar_prices p ON p.run_id = r.id
       WHERE market = ? AND departure_date BETWEEN ? AND ?
@@ -122,14 +123,16 @@ function calendar(
           OR (? AND r.source IN ('live', 'captured')))
         AND (? IS NULL OR departure_date = ?)
     )
-    SELECT provider, source, departureDate, returnDate, checkedAtMs, fare, status,
+    SELECT provider, source, roundedUi, departureDate, returnDate, checkedAtMs, fare, status,
       (SELECT p.indicative_fare_minor FROM calendar_runs r JOIN calendar_prices p ON p.run_id = r.id
         WHERE r.provider = prices.provider AND r.source = prices.source AND r.source <> 'unverified'
+          AND r.rounded_ui = prices.roundedUi
           AND r.market = ? AND r.status = 'complete'
           AND p.departure_date = prices.departureDate AND p.return_date = prices.returnDate
           AND (COALESCE(r.observed_at_ms, r.checked_at_ms), r.id) < (prices.checkedAtMs, prices.id)
         ORDER BY COALESCE(r.observed_at_ms, r.checked_at_ms) DESC, r.id DESC LIMIT 1) AS prior,
       EXISTS(SELECT 1 FROM calendar_runs r WHERE r.provider = prices.provider AND r.source = prices.source AND r.market = ?
+        AND r.rounded_ui = prices.roundedUi
         AND r.request_json = prices.request_json AND (r.checked_at_ms, r.id) > (prices.fetchedAtMs, prices.id)) AS superseded
     FROM prices WHERE rank = 1 ORDER BY departureDate, returnDate, provider
   `)
@@ -190,6 +193,7 @@ function qualifyingDeals(watch: CalendarWatch, cells: ReturnType<typeof calendar
         row.nights >= watch.minNights &&
         row.nights <= watch.maxNights &&
         (genuinePrice(row) || !genuinePairs.has(pricePair(row))) &&
+        !row.roundedUi &&
         row.status === "complete" &&
         !row.stale &&
         meetsFareThreshold(row.fare, row.prior ?? undefined, thresholds),
@@ -309,6 +313,7 @@ export function watchPrices(
       status: row.status,
       kind: "indicative",
       source: row.source,
+      roundedUi: row.roundedUi,
       synthetic: row.source === "synthetic",
     })),
   );

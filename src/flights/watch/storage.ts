@@ -243,7 +243,7 @@ export class CalendarWatchStore {
         .prepare(`
         SELECT id FROM calendar_runs
         WHERE provider = ? AND source = 'live' AND status IN ('complete', 'empty') AND request_json = ?
-          AND observed_at_ms BETWEEN ? AND ? ORDER BY observed_at_ms DESC LIMIT 1
+          AND observed_at_ms BETWEEN ? AND ? ORDER BY rounded_ui ASC, observed_at_ms DESC LIMIT 1
       `)
         .get(sourceProvider, encoded, now - 15 * 60_000, now) as { id: number } | undefined;
       const match = recent ? this.#matchPassive(recent.id).find((entry) => entry.jobId === id) : undefined;
