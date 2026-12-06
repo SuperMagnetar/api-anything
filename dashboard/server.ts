@@ -130,6 +130,10 @@ export function dashboardServer(state: DashboardState, calendarProvider?: Calend
 
       if (request.method === "POST") {
         switch (url.pathname) {
+          case "/api/scheduler/limits":
+            if (!state.scheduler().controls) throw new RequestError(403, "Scheduler controls are disabled.");
+            json(response, state.setMonitoringLimits(await body(request)));
+            return;
           case "/api/scheduler": {
             const scheduler = state.scheduler();
             if (!scheduler.controls) throw new RequestError(403, "Scheduler controls are disabled.");

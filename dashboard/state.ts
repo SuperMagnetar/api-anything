@@ -7,6 +7,7 @@ import {
   schedulerControl,
   schedulerLimits,
   schedulerStatus,
+  setMonitoringLimits,
 } from "../src/flights/watch/scheduler-control.js";
 import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
@@ -163,6 +164,10 @@ export class DashboardState {
           ? Math.max(this.clock(), Math.min(...next), snapshot.pacedUntilMs, timing.cooldownUntilMs ?? 0)
           : null,
     };
+  }
+
+  setMonitoringLimits(input: unknown) {
+    return setMonitoringLimits(this.#db, input);
   }
 
   setSchedulerMode(mode: SchedulerMode) {

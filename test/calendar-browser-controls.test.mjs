@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
-import { configureCalendar, displayedMonth } from "../examples/calendar-browser-controls.mjs";
+import { configureCalendar, continueCalendar, displayedMonth } from "../examples/calendar-browser-controls.mjs";
 import {
   airportMetadataCodes,
   coversCalendarAnchor,
@@ -96,10 +96,16 @@ test("Chromium independently selects two routes, changes settings and advances t
           item.onclick = () => {onSelect(); item.remove();};
           choices.replaceChildren(item);
         };
+        const record = (kind) => {
+          if (window.measure) void fetch("http://fixture.invalid/" + kind, {mode: "no-cors"}).catch(() => {});
+        };
         for (const field of document.querySelectorAll("input")) {
           const label = field.getAttribute("aria-label");
           if (label === "Departure") continue;
-          field.oninput = () => options(field.value, () => field.setAttribute("aria-label", label + " " + field.value));
+          field.oninput = () => options(field.value, () => {
+            field.setAttribute("aria-label", label + " " + field.value);
+            record("airport");
+          });
         }
         trip.onclick = () => options("Round trip", () => trip.textContent = "Round trip");
         cabin.onclick = () => options("Economy", () => cabin.textContent = "Economy");
@@ -140,6 +146,63 @@ test("Chromium independently selects two routes, changes settings and advances t
     assert.equal(await page.locator('[aria-label="Where to? ZQN"]').count(), 0);
     assert.equal(await page.getByText("13 day trips", { exact: true }).count(), 1);
     assert.equal(await displayedMonth(page), "2027-05");
+    const browserRequests = [];
+    await page.route("http://fixture.invalid/**", async (route) => {
+      browserRequests.push(new URL(route.request().url()).pathname);
+      await route.fulfill({ status: 204 });
+    });
+    const sample = async (retain) => {
+      const at = performance.now();
+      let tabSetups = 0;
+      let completed = 0;
+      browserRequests.length = 0;
+      for (const [i, month] of [2, 2, 3, 3, 4].entries()) {
+        const next = {
+          ...request,
+          nights: 10 + i,
+          departure: {
+            from: `2027-0${month}-01`,
+            through: `2027-0${month}-27`,
+          },
+        };
+        const check = () => {};
+        const ready = () => false;
+        if (!retain || !i) {
+          await page.setContent(form);
+          await page.evaluate(() => {
+            window.measure = true;
+          });
+          tabSetups++;
+          await configureCalendar(page, next, check, ready);
+        } else await continueCalendar(page, next, check, ready, () => {});
+        assert.equal(await displayedMonth(page), `2027-0${month}`);
+        assert.equal(await page.getByText(`${next.nights} day trips`, { exact: true }).count(), 1);
+        await page.evaluate(() => fetch("http://fixture.invalid/calendar", { mode: "no-cors" }));
+        completed++;
+      }
+      return {
+        tabSetups,
+        completed,
+        calendar: browserRequests.filter((kind) => kind === "/calendar").length,
+        airport: browserRequests.filter((kind) => kind === "/airport").length,
+        elapsedMs: Math.round(performance.now() - at),
+      };
+    };
+    const cold = await sample(false);
+    const retained = await sample(true);
+    assert.deepEqual([cold.tabSetups, cold.completed, cold.calendar, cold.airport], [5, 5, 5, 10]);
+    assert.deepEqual([retained.tabSetups, retained.completed, retained.calendar, retained.airport], [1, 5, 5, 2]);
+    t.diagnostic(JSON.stringify({ cold, retained }));
+    await assert.rejects(
+      continueCalendar(
+        page,
+        { ...request, destination: "MUC" },
+        () => {},
+        () => false,
+        () => {},
+      ),
+      /route could not be verified/,
+    );
     await page.setContent(form);
     await page.evaluate(() => {
       const duration = document.querySelector("#duration");

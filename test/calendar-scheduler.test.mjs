@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { routeKey } from "../examples/calendar-scheduler.mjs";
 import { provider, SchedulerState, windows } from "../examples/calendar-scheduler-state.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
@@ -236,4 +237,40 @@ test("a small watch budget rotates to the next unsearched window after refresh",
   } finally {
     state.close();
   }
+});
+
+test("route identity comprises airport pair and party settings, independent of duration and dates", (t) => {
+  const { watch } = setup(t);
+  const [first, second] = windows(watch, "2027-02-01");
+  assert.equal(routeKey(first), routeKey(second));
+  for (const changes of [{ adults: 2 }, { cabin: "business" }, { currency: "EUR" }, { destination: "MUC" }])
+    assert.notEqual(routeKey(first), routeKey({ ...first, ...changes }));
+});
+
+test("a scheduled job reuses overlapping precise prices from earlier in the same cycle", (t) => {
+  const { store, watch } = setup(t);
+  const day = "2027-03-01";
+  const now = Date.parse(`${day}T12:00:00Z`);
+  const request = { ...windows(watch, day)[0], departure: { from: day, through: day } };
+  assert.equal(store.watches.queuePassiveWindow(watch.id, request, provider, now).reused, false);
+  const initial = store.watches.jobs()[0];
+  const older = now - 3 * 3_600_000;
+  store.calendar.record(
+    provider,
+    { ...request, departure: { from: day, through: "2027-03-02" } },
+    {
+      status: "complete",
+      observedAtMs: older,
+      quotes: [
+        { departureDate: day, returnDate: "2027-03-11", indicativeFareMinor: 80000 },
+        { departureDate: "2027-03-02", returnDate: "2027-03-12", indicativeFareMinor: 82000 },
+      ],
+    },
+    { source: "live", checkedAtMs: older, elapsedMs: 0 },
+  );
+  store.watches.queuePassiveWindow(watch.id, request, provider, now + 1);
+  assert.equal(store.watches.job(initial.id).status, "queued");
+  const cached = store.watches.queuePassiveWindow(watch.id, request, provider, now + 1, day);
+  assert.equal(cached.jobId, initial.id);
+  assert.equal(store.watches.job(initial.id).status, "done");
 });

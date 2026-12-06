@@ -3,7 +3,12 @@ import { calendarRequestSchema, epochDay, isoDate } from "../src/flights/calenda
 import { flightRequestSchema } from "../src/flights/model.ts";
 import { meetsFareThreshold } from "../src/flights/thresholds.ts";
 import { watchComparisonRoutes, watchPriority, watchThresholds } from "../src/flights/watch/model.ts";
-import { initScheduler, schedulerControl, schedulerLimits } from "../src/flights/watch/scheduler-control.ts";
+import {
+  getMonitoringLimits,
+  initScheduler,
+  schedulerControl,
+  schedulerLimits,
+} from "../src/flights/watch/scheduler-control.ts";
 
 const dayMs = 86_400_000;
 export const provider = "google-flights-passive";
@@ -50,8 +55,21 @@ export class SchedulerState {
   control(mode) {
     schedulerControl(this.db, mode);
   }
+  limits() {
+    return getMonitoringLimits(this.db);
+  }
   heartbeat(ms) {
     this.db.prepare("UPDATE calendar_scheduler_service SET heartbeat_ms=? WHERE id=1").run(ms);
+  }
+  lastAttemptEnd() {
+    return (
+      this.db
+        .prepare(`
+      SELECT started_ms + COALESCE(json_extract(result,'$.elapsedMs'),0) AS at
+      FROM calendar_scheduler_attempts ORDER BY id DESC LIMIT 1
+    `)
+        .get()?.at ?? 0
+    );
   }
   budgetUntil(now, limit) {
     const oldest = this.db

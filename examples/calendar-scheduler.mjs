@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { browserChoice } from "../src/browser.ts";
@@ -12,12 +12,13 @@ import { schedulerLimits } from "../src/flights/watch/scheduler-control.ts";
 import { provider, SchedulerState, supported, windows } from "./calendar-scheduler-state.mjs";
 
 function processFor(command, args, env = process.env) {
-  const child = spawn(command, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"] });
   let output = "";
   child.stdout.on("data", (chunk) => {
     output = (output + chunk).slice(-16384);
   });
   child.stderr.resume();
+  child.stdin.on("error", () => {});
   const finished = new Promise((resolve) => {
     child.once("error", () => resolve(-1));
     child.once("close", (code) => resolve(code ?? -1));
@@ -25,6 +26,13 @@ function processFor(command, args, env = process.env) {
   return {
     alive: () => child.exitCode === null && child.signalCode === null,
     output: () => output,
+    take() {
+      const value = output;
+      output = "";
+      return value;
+    },
+    send: (value) => child.stdin.write(`${JSON.stringify(value)}\n`),
+    end: () => child.stdin.end(),
     finished,
     async close() {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
@@ -38,19 +46,22 @@ function processFor(command, args, env = process.env) {
   };
 }
 
-async function waitFor(read, timeout) {
+async function waitFor(read, timeout, message = "Local Chromium startup or collector readiness timed out.") {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
     const result = await read();
     if (result) return result;
     await sleep(100);
   }
-  throw new Error("Local Chromium startup or collector readiness timed out.");
+  throw new Error(message);
 }
+
+export const routeKey = ({ origin, destination, adults, cabin, currency }) =>
+  JSON.stringify([origin, destination, adults, cabin, currency]);
 
 class BrowserRun {
   async open() {
-    if (this.endpoint && this.chrome.alive()) return;
+    if (this.endpoint && this.chrome.alive()) return false;
     if (this.chrome) await this.close();
     const binary = browserChoice()?.bin;
     if (!binary || !process.env.DISPLAY) throw new Error("Chromium and an X display are required.");
@@ -71,67 +82,145 @@ class BrowserRun {
         if (port > 0 && port <= 65535) return `http://127.0.0.1:${port}`;
       } catch {}
     }, 12000);
+    return true;
   }
 
-  async run(file, watch, request) {
-    await this.open();
-    const browser = await chromium.connectOverCDP(this.endpoint, { noDefaults: true, timeout: 5000 });
+  validRoute(now) {
+    return (
+      this.route?.ready &&
+      this.chrome?.alive() &&
+      this.route.driver.alive() &&
+      this.route.collector.alive() &&
+      this.route.attempts < 5 &&
+      now - this.route.started < 13 * 3_600_000
+    );
+  }
+
+  compatible(request, now = Date.now()) {
+    return this.route?.key === routeKey(request) && this.validRoute(now);
+  }
+
+  async run(file, watch, request, reuse) {
+    const reusedTab = reuse && this.compatible(request);
+    if (!reusedTab) await this.endRoute();
+    const setup = Date.now();
+    const browserStarted = await this.open();
     try {
-      if (!browser.contexts()[0].pages().length) await browser.contexts()[0].newPage();
-    } finally {
-      await browser.close();
-    }
-    const env = { ...process.env, API_ANYTHING_CDP: this.endpoint, API_ANYTHING_CALENDAR_DOM: "1" };
-    const script = (name, args) =>
-      processFor(process.execPath, ["--import", "tsx", fileURLToPath(new URL(name, import.meta.url)), ...args], env);
-    const collector = script("./passive-calendar.mjs", [file, "USD"]);
-    let driver;
-    let timer;
-    try {
-      await waitFor(() => collector.output().includes("collector ready"), 8000);
-      driver = script("./calendar-browser-discovery.mjs", [
-        file,
-        watch.id,
-        request.departure.from,
-        request.departure.through,
-        String(request.nights),
-        "--missing",
-      ]);
-      const code = await Promise.race([
-        driver.finished,
-        new Promise((resolve) => {
-          timer = setTimeout(() => resolve(-1), 100000);
-        }),
-      ]);
-      if (code !== 0) throw new Error("Guarded Chromium driver exited or reached its deadline.");
-      const result = JSON.parse(driver.output().trim().split("\n").at(-1));
-      const outcomes = collector
-        .output()
+      if (reusedTab) {
+        this.route.driver.send({
+          watchId: watch.id,
+          from: request.departure.from,
+          through: request.departure.through,
+          nights: request.nights,
+        });
+      } else {
+        const browser = await chromium.connectOverCDP(this.endpoint, { noDefaults: true, timeout: 5000 });
+        try {
+          if (!browser.contexts()[0].pages().length) await browser.contexts()[0].newPage();
+        } finally {
+          await browser.close();
+        }
+        const env = { ...process.env, API_ANYTHING_CDP: this.endpoint, API_ANYTHING_CALENDAR_DOM: "1" };
+        const script = (name, args) =>
+          processFor(
+            process.execPath,
+            ["--import", "tsx", fileURLToPath(new URL(name, import.meta.url)), ...args],
+            env,
+          );
+        const collector = script("./passive-calendar.mjs", [file, "USD"]);
+        this.route = { collector, key: routeKey(request), started: Date.now(), attempts: 0 };
+        await waitFor(() => collector.output().includes("collector ready"), 8000);
+        this.route.driver = script("./calendar-browser-discovery.mjs", [
+          file,
+          watch.id,
+          request.departure.from,
+          request.departure.through,
+          String(request.nights),
+          "--missing",
+          ...(reuse ? ["--route-session"] : []),
+        ]);
+      }
+      const session = this.route;
+      const setupMs = Date.now() - setup;
+      const result = await waitFor(
+        () => {
+          const line = session.driver
+            .output()
+            .split("\n")
+            .find((line, i, all) => i < all.length - 1 && line.startsWith("{"));
+          if (!line && !session.driver.alive()) throw new Error("Guarded Chromium driver exited without a result.");
+          if (line) {
+            session.driver.take();
+            return JSON.parse(line);
+          }
+        },
+        100000,
+        "Guarded Chromium driver reached its deadline.",
+      );
+      const outcomes = session.collector
+        .take()
         .split("\n")
-        .filter((line) => line.startsWith("{"))
-        .map((line) => {
+        .flatMap((line) => {
+          if (!line.startsWith("{")) return [];
           try {
             const { outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs } =
               JSON.parse(line);
-            return { outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs };
+            return outcome ? [{ outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs }] : [];
           } catch {
-            return undefined;
+            return [];
           }
-        })
-        .filter((row) => row?.outcome);
-      return { ...result, collection: outcomes };
+        });
+      session.attempts++;
+      session.ready =
+        result.retained &&
+        !outcomes.some(
+          (row) =>
+            row.reason === "provider-error" || row.reason === "access-required" || row.outcome === "rate-limited",
+        );
+      if (!session.ready) await this.endRoute();
+      return {
+        ...result,
+        collection: outcomes,
+        reusedTab,
+        tabStarts: reusedTab ? 0 : 1,
+        browserStarts: Number(browserStarted),
+        setupMs,
+      };
     } catch (error) {
-      // Tear down the browser while the request guard still owns the tab on a timeout.
-      await this.close();
+      await this.close(true);
       throw error;
-    } finally {
-      clearTimeout(timer);
-      await driver?.close();
-      await collector.close();
     }
   }
 
-  async close() {
+  async endRoute() {
+    const route = this.route;
+    this.route = undefined;
+    if (!route) return;
+    route.driver?.end();
+    if (route.driver) {
+      let timer;
+      try {
+        await Promise.race([
+          route.driver.finished,
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, 2500);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+      // Dispose of Chromium before killing a driver that has not closed its guarded page.
+      if (route.driver.alive()) {
+        await this.chrome?.close();
+        await route.driver.close();
+      }
+    }
+    await route.collector.close();
+  }
+
+  async close(force = false) {
+    if (force) await this.chrome?.close();
+    await this.endRoute();
     await this.chrome?.close();
     if (this.dir) rmSync(this.dir, { recursive: true, force: true });
     this.endpoint = this.chrome = this.dir = undefined;
@@ -245,7 +334,7 @@ async function main(file, command, args) {
     while (!interrupted && (service || (state.mode() === "running" && (command === "start" || attempted < max)))) {
       const mode = state.mode();
       if (service && mode !== lastReportedMode) {
-        console.log(JSON.stringify({ event: "scheduler-mode", mode, limits: schedulerLimits }));
+        console.log(JSON.stringify({ event: "scheduler-mode", mode, limits: state.limits() }));
         lastReportedMode = mode;
       }
       if (mode !== "running") {
@@ -255,7 +344,13 @@ async function main(file, command, args) {
         continue;
       }
       const now = Date.now();
-      const work = plans(now).find(({ watch }) => !seen.has(watch.id));
+      const plan = plans(now).filter(({ watch }) => !seen.has(watch.id));
+      const limits = state.limits();
+      if (browser.route && (!limits.reuseRouteSessions || !browser.validRoute(now))) await browser.endRoute();
+      const work =
+        (limits.reuseRouteSessions &&
+          plan.find((item) => item.next <= now && item.request && browser.compatible(item.request, now))) ||
+        plan[0];
       if (!work) {
         if (!service) break;
         await sleep(2000);
@@ -270,9 +365,14 @@ async function main(file, command, args) {
         if (service) continue;
         break;
       }
-      const budgetUntil = operational ? state.budgetUntil(now, schedulerLimits.dailyAttempts) : 0;
+      const budgetUntil = operational ? state.budgetUntil(now, limits.dailyAttempts) : 0;
       if (budgetUntil) state.pace(budgetUntil);
-      const next = Math.max(work.next, state.nextAt(), (timing.lastCheckedAtMs ?? 0) + work.watch.minIntervalMs);
+      const next = Math.max(
+        work.next,
+        state.nextAt(),
+        operational ? state.lastAttemptEnd() + limits.minimumGapMs : 0,
+        (timing.lastCheckedAtMs ?? 0) + work.watch.minIntervalMs,
+      );
       if (next > now) {
         if (command === "once" && work.next > now) break;
         await sleep(Math.min(next - now, 2000));
@@ -282,7 +382,8 @@ async function main(file, command, args) {
         state.advance(work, now, false, operational);
         continue;
       }
-      const id = state.begin(work, now, gap);
+      const interval = operational ? limits.minimumGapMs : gap;
+      const id = state.begin(work, now, interval);
       attempted++;
       if (command === "once") seen.add(work.watch.id);
       let result;
@@ -294,7 +395,7 @@ async function main(file, command, args) {
           result,
           job.status === "done"
             ? { status: "cached", outcome: job.outcome }
-            : await browser.run(file, work.watch, work.request),
+            : await browser.run(file, work.watch, work.request, limits.reuseRouteSessions),
         );
         result.missingDates = store.watches.passiveMissingDates(jobId, work.request);
         result.coveredDates =
@@ -324,7 +425,7 @@ async function main(file, command, args) {
       else if (result.sent) providerFailures = 0;
       result.elapsedMs = Date.now() - now;
       result.metered = result.status !== "failed";
-      state.pace(Date.now() + gap);
+      state.pace(Date.now() + interval);
       state.finish(id, result);
       console.log(JSON.stringify({ watchId: work.watch.id, request: work.request, ...result }));
       if (providerFailures >= 2 || restricted) {
@@ -363,7 +464,9 @@ async function main(file, command, args) {
   }
 }
 
-main(...process.argv.slice(2, 4), process.argv.slice(4)).catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main(...process.argv.slice(2, 4), process.argv.slice(4)).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

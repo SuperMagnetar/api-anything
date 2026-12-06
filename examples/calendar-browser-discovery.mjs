@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { attachEndpoint } from "../src/attach.ts";
@@ -6,7 +7,7 @@ import { calendarRequestSchema, epochDay } from "../src/flights/calendar/model.t
 import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
 import { DEFAULT_FLIGHT_COOLDOWN_MS } from "../src/flights/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
-import { configureCalendar } from "./calendar-browser-controls.mjs";
+import { configureCalendar, continueCalendar } from "./calendar-browser-controls.mjs";
 import { calendarRequestFromForm } from "./passive-calendar.mjs";
 
 const host = "https://www.google.com";
@@ -227,7 +228,7 @@ export function airportMetadataCodes(url, method, form, phase, selected) {
   } catch {}
 }
 
-async function run(file, watchId, from, through, nights, mode) {
+async function run(file, watchId, from, through, nights, mode, next) {
   if (!file || !statSync(file).isFile()) throw new Error("Select an existing Fare Atlas database.");
   const store = new FlightStore(file);
   let browser;
@@ -244,6 +245,7 @@ async function run(file, watchId, from, through, nights, mode) {
   let phase = "preflight";
   let release;
   let handoff;
+  let active = true;
   const trace = process.env.API_ANYTHING_CALENDAR_DRIVER_TRACE === "1";
   const report = (entry) => {
     if (trace) console.error(JSON.stringify(entry));
@@ -251,10 +253,10 @@ async function run(file, watchId, from, through, nights, mode) {
   try {
     release = await store.claimProvider(provider);
     if (!release) throw new Error("Another browser discovery is in progress.");
-    const watch = store.watches.list().find((entry) => entry.id === watchId);
+    let watch = store.watches.list().find((entry) => entry.id === watchId);
     if (watch?.adults !== 1 || watch.cabin !== "economy" || watch.currency !== "USD")
       throw new Error("Select an enabled one-adult Economy USD watch.");
-    const selected = calendarRequestSchema.parse({
+    let selected = calendarRequestSchema.parse({
       origin: watch.discoveryAirport,
       destination: watch.destination,
       adults: watch.adults,
@@ -268,7 +270,9 @@ async function run(file, watchId, from, through, nights, mode) {
     const timing = store.providerTiming(provider);
     if ((timing.cooldownUntilMs ?? 0) > now || now - (timing.lastCheckedAtMs ?? 0) < watch.minIntervalMs)
       throw new Error("Provider is cooling down or pacing.");
-    const permitted = await policies(() => policyRequests++);
+    let permitted = await policies(() => policyRequests++);
+    let policyCheckedAt = Date.now();
+    let retained = false;
     const accessReason = (url) => {
       if (!url) return "invalid-url";
       if (!permitted.has(url.origin)) return "application-origin-allowlist";
@@ -287,18 +291,22 @@ async function run(file, watchId, from, through, nights, mode) {
     const jobState = () => store.watches.job(job.jobId);
     const done = () => jobState()?.status === "done";
     if (done()) return { jobId: job.jobId, sent, policyRequests, status: "cached", outcome: jobState().outcome };
-    const missing = store.watches.passiveMissingDates(job.jobId, selected);
-    const goal =
-      mode === "--missing" && missing.length
-        ? { ...selected, departure: { from: missing[0], through: missing.at(-1) } }
-        : selected;
-    const anchor = mode === "--missing" ? goal.departure.through : undefined;
-    const browse = anchor
-      ? {
-          ...goal,
-          departure: { from: missing.find((date) => date.slice(0, 7) === anchor.slice(0, 7)), through: anchor },
-        }
-      : goal;
+    let goal, anchor, browse;
+    const narrow = () => {
+      const missing = store.watches.passiveMissingDates(job.jobId, selected);
+      goal =
+        mode === "--missing" && missing.length
+          ? { ...selected, departure: { from: missing[0], through: missing.at(-1) } }
+          : selected;
+      anchor = mode === "--missing" && missing.length ? goal.departure.through : undefined;
+      browse = anchor
+        ? {
+            ...goal,
+            departure: { from: missing.find((date) => date.slice(0, 7) === anchor.slice(0, 7)), through: anchor },
+          }
+        : goal;
+    };
+    narrow();
     cdp = await page.context().newCDPSession(page);
     const { frameTree } = await cdp.send("Page.getFrameTree");
     const mainFrame = frameTree.frame.id;
@@ -318,7 +326,7 @@ async function run(file, watchId, from, through, nights, mode) {
         hasUiState: url?.searchParams.has("tfu"),
       });
       if (handoff) handoff.navigation = documentKind(url);
-      if (accessReason(url)) stop = refusedNavigation(url);
+      if (!active || accessReason(url)) stop = refusedNavigation(url);
     });
     await cdp.send("Page.enable");
     const check = () => {
@@ -371,6 +379,12 @@ async function run(file, watchId, from, through, nights, mode) {
           await fail();
           return;
         }
+        if (!active) {
+          if (topLevel) stop = refusedNavigation(url);
+          decision(false, "application-idle-session");
+          await fail();
+          return;
+        }
         if (handoff) {
           if (topLevel) handoff.navigation = documentKind(url);
           if (meta.operation && !handoff.operations.includes(meta.operation) && handoff.operations.length < 12)
@@ -385,7 +399,7 @@ async function run(file, watchId, from, through, nights, mode) {
         const metadata = !stop && airportMetadataCodes(url, method, event.request.postData, phase, selected);
         let reason = stop ? "application-stopped" : "application-unclassified-request";
         if (!stop && topLevel) {
-          admit = method === "GET" && documents < 2 && landingRequest(url);
+          admit = !retained && method === "GET" && documents < 2 && landingRequest(url);
           if (admit) documents++;
           else
             stop =
@@ -526,28 +540,93 @@ async function run(file, watchId, from, through, nights, mode) {
       await waitForLanding();
       await configure();
     }
-    for (let i = 0; i < 120 && !done() && !stop; i++) {
-      if ((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()) stop = "Provider entered cooldown.";
+    const collect = async () => {
+      for (let i = 0; i < 120 && !done() && !stop; i++) {
+        if ((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()) stop = "Provider entered cooldown.";
+        if (await visibleChallenge(page)) {
+          store.holdProvider(provider, 600_000);
+          stop = "Browser access challenge.";
+        }
+        if (!sent && i >= 11) break;
+        await page.waitForTimeout(250);
+      }
+      return {
+        jobId: job.jobId,
+        sent,
+        auxiliary,
+        airportMetadata: metadataAirports.size,
+        assets,
+        documents,
+        policyRequests,
+        phase,
+        handoff,
+        status: done() ? "complete" : "pending",
+        outcome: stop ?? jobState()?.outcome,
+      };
+    };
+    let result = await collect();
+    while (next && !stop && sent > 0) {
+      active = false;
+      release();
+      release = undefined;
+      const work = await next(result);
+      if (!work) return undefined;
+      sent = auxiliary = assets = documents = policyRequests = 0;
+      job = undefined;
+      phase = "retained preflight";
+      check();
       if (await visibleChallenge(page)) {
         store.holdProvider(provider, 600_000);
-        stop = "Browser access challenge.";
+        throw new Error("Browser access challenge.");
       }
-      if (!sent && i >= 11) break;
-      await page.waitForTimeout(250);
+      release = await store.claimProvider(provider);
+      if (!release) throw new Error("Another browser discovery is in progress.");
+      const candidate = store.watches.list().find((entry) => entry.id === work.watchId);
+      if (
+        !candidate?.enabled ||
+        candidate.discoveryAirport !== selected.origin ||
+        candidate.destination !== selected.destination ||
+        candidate.adults !== selected.adults ||
+        candidate.cabin !== selected.cabin ||
+        candidate.currency !== selected.currency
+      )
+        throw new Error("The next job is incompatible with the retained route.");
+      watch = candidate;
+      const timing = store.providerTiming(provider);
+      const now = Date.now();
+      if ((timing.cooldownUntilMs ?? 0) > now || now - (timing.lastCheckedAtMs ?? 0) < watch.minIntervalMs)
+        throw new Error("Provider is cooling down or pacing.");
+      selected = calendarRequestSchema.parse({
+        ...selected,
+        departure: { from: work.from, through: work.through },
+        nights: work.nights,
+      });
+      if (now - policyCheckedAt >= 15 * 60_000) {
+        permitted = await policies(() => policyRequests++);
+        policyCheckedAt = Date.now();
+        if (accessReason(new URL(host + landing)) || accessReason(new URL(`${host + rpc}GetCalendarPicker`)))
+          throw new Error("Landing or calendar request did not pass the access instructions.");
+      }
+      job = store.watches.queuePassiveWindow(watch.id, selected, provider, now);
+      retained = true;
+      if (done()) {
+        result = { jobId: job.jobId, sent, policyRequests, status: "cached", outcome: jobState().outcome };
+        break;
+      }
+      narrow();
+      active = true;
+      await continueCalendar(
+        page,
+        browse,
+        check,
+        () => sent > 0,
+        (step) => {
+          phase = step;
+        },
+      );
+      result = { ...(await collect()), reusedTab: true };
     }
-    return {
-      jobId: job.jobId,
-      sent,
-      auxiliary,
-      airportMetadata: metadataAirports.size,
-      assets,
-      documents,
-      policyRequests,
-      phase,
-      handoff,
-      status: done() ? "complete" : "pending",
-      outcome: stop ?? jobState()?.outcome,
-    };
+    return result;
   } catch (error) {
     if (!stop && (await visibleChallenge(page))) {
       store.holdProvider(provider, 600_000);
@@ -622,5 +701,25 @@ async function run(file, watchId, from, through, nights, mode) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  console.log(JSON.stringify(await run(...process.argv.slice(2))));
+  const args = process.argv.slice(2);
+  const persistent = args.at(-1) === "--route-session";
+  if (persistent) args.pop();
+  const input = persistent ? createInterface({ input: process.stdin }) : undefined;
+  const lines = input?.[Symbol.asyncIterator]();
+  try {
+    const result = await run(
+      ...args.slice(0, 5),
+      args[5],
+      persistent
+        ? async (value) => {
+            console.log(JSON.stringify({ ...value, retained: true }));
+            const line = await lines.next();
+            return line.done ? undefined : JSON.parse(line.value);
+          }
+        : undefined,
+    );
+    if (result) console.log(JSON.stringify(result));
+  } finally {
+    input?.close();
+  }
 }

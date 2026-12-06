@@ -1282,8 +1282,8 @@ run attempts at most one window per selected destination. Use
 The foreground worker stays off until invoked with `start --live`.
 A crash preserves progress and requires explicit relaunch. Pause and stop
 take effect before the next attempt and let an in-flight guarded attempt
-finish within its deadline. Each operation gets a fresh guarded tab in the
-same isolated Chromium process. The collector attaches only to that tab,
+finish within its deadline. By default each operation gets a fresh guarded tab
+in the same isolated Chromium process. The collector attaches only to that tab,
 and the driver closes it while its guard is still active.
 
 ```sh
@@ -1477,3 +1477,47 @@ Start being disabled during a cooldown were tested against an isolated
 localhost dashboard. A service restart verified stopped-mode persistence.
 A full VM reboot and live browser failure were outside this deployment
 validation.
+
+### Retained Chromium route sessions
+
+In normal mode, **Settings → Monitoring limits** persists the daily attempt
+cap, the global gap, and the route-session opt-in. The controls accept
+1–24 attempts per rolling day and gaps from 180 seconds to 24 hours.
+They cannot raise the original ceilings. The priority-based watch spacing,
+cooldowns, and per-watch budgets still apply. The worker reads these
+settings before selecting the next attempt.
+
+With reuse enabled, already-eligible work for the same origin, destination,
+passenger count, cabin, and currency takes precedence while the guarded tab
+is live. The driver keeps that tab and collector attached, navigates to the
+missing month and adjusts duration through the existing visible controls.
+The request guard denies all page requests between jobs. Each resumed
+operation rechecks the cooldown and validates the route and requested
+calendar dates. Access instructions are refreshed before reuse when more
+than 15 minutes old. A tab is retired on a route change, an unsafe or
+unusable outcome, a pause or stop, or after five attempts or 13 hours.
+There is one retained tab per worker. When another route is due before a
+compatible window, the worker can move on instead of waiting for affinity.
+
+The driver admits at most one calendar request per operation. It stores
+all validated dates in that response, including relevant prefetched or
+overlapping dates. The scheduler can use complete or empty genuine
+observations from earlier in the same watch cycle, up to 24 hours old.
+Manual jobs keep the 15-minute overlap cache. An existing pending job
+rechecks the cache before entering Chromium, so a response saved after
+queue creation can satisfy it without another request.
+
+The monitoring panel records Chromium process launches, guarded tab
+setups, retained-tab attempts, and setup time separately from calendar,
+airport, metadata, document, asset, and policy requests. Historical
+attempts and interrupted attempts can have incomplete counters.
+
+A localhost Chromium comparison exercised five compatible windows with
+durations 10–14 and three displayed months. Both paths reached all five
+requested states and emitted five mocked calendar requests. Reinitializing
+the route took 11.94 seconds, five setups, and ten mocked airport requests.
+Retaining the route took 4.18 seconds, one setup, and two mocked airport
+requests. Both paths shared the same Chromium process. These timings
+measure local UI work with the external pacing delays excluded. Live
+completion rates and response times for the retained driver still need a
+bounded pilot. The currently running services were left in place.

@@ -233,6 +233,7 @@ function schedulerPanel() {
       ${metric("Date coverage", `${count(totals.coveredDates ?? 0)}/${count(totals.requestedDates ?? 0)}`, totals.meanResponseMs == null ? "Response time unavailable" : `${(totals.meanResponseMs / 1000).toFixed(1)} s mean response`)}
     </div>
     <p>Past 24 hours · ${count(totals.airportLookups ?? 0)} airport lookups · ${count(totals.metadataRequests ?? 0)} airport metadata requests · ${count(totals.assetRequests ?? 0)} assets · ${count(totals.documentRequests ?? 0)} documents · ${count(totals.policyRequests ?? 0)} policy checks · ${count(totals.unmeteredAttempts ?? 0)} attempts with incomplete request counts</p>
+    <p>${count(totals.tabStarts ?? 0)} tab setups · ${count(totals.reusedTabs ?? 0)} retained-tab attempts · ${count(totals.browserStarts ?? 0)} Chromium startups${totals.meanSetupMs == null ? "" : ` · ${(totals.meanSetupMs / 1000).toFixed(1)} s mean setup`}</p>
     ${online && scheduler.mode === "running" ? `<p>${next && next > state.now ? `Next attempt no earlier than ${escape(time(next))}` : "Waiting for eligible work"}</p>` : ""}
     ${
       scheduler.recent.length
@@ -382,6 +383,21 @@ function notificationPanel() {
   );
 }
 
+function monitoringSettings() {
+  const limits = state.scheduler.limits;
+  if (!state.scheduler.controls || typeof limits.reuseRouteSessions !== "boolean") return "";
+  return panel(
+    "Monitoring limits",
+    "",
+    `<form id="monitoring-limits">
+    <label>Attempts per rolling day<input type="number" name="dailyAttempts" min="1" max="24" value="${limits.dailyAttempts}" required></label>
+    <label>Seconds between attempts<input type="number" name="gap" min="180" max="86400" value="${limits.minimumGapMs / 1000}" required></label>
+    <label><input type="checkbox" name="reuse" ${limits.reuseRouteSessions ? "checked" : ""}> Reuse a compatible priced calendar tab</label>
+    <button type="submit">Save monitoring limits</button>
+  </form>`,
+  );
+}
+
 function settings() {
   const rows = state.costs
     .map(
@@ -403,7 +419,7 @@ function settings() {
         : empty("Add a cost setting to include that airport in total-cost rankings."),
     )}
       ${panel(activeCost ? "Edit airport cost" : "Add airport cost", "", costForm(activeCost), activeCost ? "<button data-new-cost>New cost</button>" : "")}</div>
-      <div class="stack">${notificationPanel()}${panel("Appearance", "", "<button data-theme-toggle>Switch color mode</button>")}</div></div>`
+      <div class="stack">${notificationPanel()}${monitoringSettings()}${panel("Appearance", "", "<button data-theme-toggle>Switch color mode</button>")}</div></div>`
   );
 }
 
@@ -609,7 +625,16 @@ document.addEventListener("submit", async (event) => {
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    if (form.id === "watch-form") {
+    if (form.id === "monitoring-limits") {
+      const fields = new FormData(form);
+      await api("/api/scheduler/limits", {
+        dailyAttempts: Number(fields.get("dailyAttempts")),
+        minimumGapMs: Number(fields.get("gap")) * 1000,
+        reuseRouteSessions: fields.has("reuse"),
+      });
+      await load();
+      notify("Monitoring limits saved.");
+    } else if (form.id === "watch-form") {
       const draft = readWatch(form);
       if (!form.elements.namedItem("id") && state.watches.some((watch) => watch.id === draft.id))
         throw Error("This route already has a watch. Edit or restore it from the watchlist.");

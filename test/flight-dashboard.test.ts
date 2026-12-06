@@ -375,6 +375,26 @@ test("monitoring controls require an online service, honor same-origin checks an
   const db = new DatabaseSync(file);
   t.after(() => db.close());
   assert.equal((await (await get()).json()).scheduler.mode, "stopped");
+  assert.equal(
+    (
+      await post("/api/scheduler/limits", {
+        dailyAttempts: 25,
+        minimumGapMs: 180_000,
+        reuseRouteSessions: true,
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await post("/api/scheduler/limits", {
+        dailyAttempts: 6,
+        minimumGapMs: 240_000,
+        reuseRouteSessions: true,
+      })
+    ).status,
+    200,
+  );
   assert.equal((await post("/api/scheduler", { mode: "running" })).status, 409);
   db.prepare("UPDATE calendar_scheduler_service SET heartbeat_ms=? WHERE id=1").run(state.clock());
   assert.equal((await post("/api/scheduler", { mode: "running" }, { origin: "https://other.test" })).status, 403);
@@ -385,6 +405,9 @@ test("monitoring controls require an online service, honor same-origin checks an
   try {
     assert.equal(reopened.scheduler().mode, "paused");
     assert.equal(reopened.scheduler().controls, false);
+    assert.equal(reopened.scheduler().limits.reuseRouteSessions, true);
+    assert.equal(reopened.scheduler().limits.dailyAttempts, 6);
+    assert.equal(reopened.scheduler().limits.minimumGapMs, 240_000);
   } finally {
     reopened.close();
   }

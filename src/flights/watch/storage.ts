@@ -235,28 +235,33 @@ export class CalendarWatchStore {
         .all(watchId, sweep) as { id: number; request: string; sweep: string; provider: string | null }[];
       const encoded = JSON.stringify(request);
       const existing = rows.find((row) => row.request === encoded && row.provider === sourceProvider);
-      if (existing) return { jobId: existing.id, reused: true };
-      const next = this.nextSweepDate(watch, "live");
-      const continuing =
-        cycle &&
-        cycle < sweep &&
-        this.db
-          .prepare(`
+      let id = existing?.id;
+      if (id === undefined) {
+        const next = this.nextSweepDate(watch, "live");
+        const continuing =
+          cycle &&
+          cycle < sweep &&
+          this.db
+            .prepare(`
         SELECT 1 FROM calendar_watch_jobs j JOIN calendar_watch_passive p ON p.job_id=j.id
         WHERE j.watch_id=? AND j.source='live' AND j.kind='discovery' AND p.provider=?
           AND j.sweep BETWEEN ? AND ? LIMIT 1
       `)
-          .get(watchId, sourceProvider, cycle, sweep);
-      if (
-        rows.filter((row) => !cycle || row.sweep === sweep).length >= watch.maxCalendarSearches ||
-        (next && next > sweep && !continuing && !rows.some((row) => row.sweep === sweep))
-      )
-        throw new Error("The watch's live search budget or refresh interval has been reached.");
-      if (!this.#insert(watch, sweep, { kind: "discovery", request }, "live"))
-        throw new Error("This window already belongs to another live job.");
-      const { id } = this.db.prepare("SELECT last_insert_rowid() AS id").get() as { id: number };
-      this.db.prepare("INSERT INTO calendar_watch_passive(job_id, provider) VALUES (?, ?)").run(id, sourceProvider);
-      this.db.prepare("UPDATE calendar_watch_jobs SET outcome = 'awaiting-browser' WHERE id = ?").run(id);
+            .get(watchId, sourceProvider, cycle, sweep);
+        if (
+          rows.filter((row) => !cycle || row.sweep === sweep).length >= watch.maxCalendarSearches ||
+          (next && next > sweep && !continuing && !rows.some((row) => row.sweep === sweep))
+        )
+          throw new Error("The watch's live search budget or refresh interval has been reached.");
+        if (!this.#insert(watch, sweep, { kind: "discovery", request }, "live"))
+          throw new Error("This window already belongs to another live job.");
+        id = (this.db.prepare("SELECT last_insert_rowid() AS id").get() as { id: number }).id;
+        this.db.prepare("INSERT INTO calendar_watch_passive(job_id, provider) VALUES (?, ?)").run(id, sourceProvider);
+        this.db.prepare("UPDATE calendar_watch_jobs SET outcome = 'awaiting-browser' WHERE id = ?").run(id);
+      }
+      const freshSince = cycle
+        ? Math.min(now - 15 * 60_000, Math.max(epochDay(cycle) * 86_400_000, now - 86_400_000))
+        : now - 15 * 60_000;
       const recent = this.db
         .prepare(`
         SELECT id FROM calendar_runs
@@ -274,7 +279,7 @@ export class CalendarWatchStore {
           request.nights,
           request.departure.through,
           request.departure.from,
-          now - 15 * 60_000,
+          freshSince,
           now,
         ) as { id: number }[];
       let match: ReturnType<CalendarWatchStore["matchPassiveCalendar"]>[number] | undefined;
@@ -282,7 +287,7 @@ export class CalendarWatchStore {
         match = this.#matchPassive(run.id).find((entry) => entry.jobId === id) ?? match;
         if (match && !match.missing.length) break;
       }
-      return { jobId: id, reused: false, ...(match ? { matched: match } : {}) };
+      return { jobId: id, reused: Boolean(existing), ...(match ? { matched: match } : {}) };
     });
   }
 

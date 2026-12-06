@@ -222,6 +222,26 @@ export async function configureCalendar(page, request, check, ready, phase = () 
   await moveCalendar(page, target, check, ready);
 }
 
+export async function continueCalendar(page, request, check, ready, phase) {
+  for (const [label, airport] of [
+    ["Where from?", request.origin],
+    ["Where to?", request.destination],
+  ]) {
+    if (!(await page.locator(`input[aria-label^="${label}"][aria-label$=" ${airport}"]`).count()))
+      throw new Error("The retained calendar route could not be verified.");
+  }
+  if (
+    !(await durationLabel(page).first().isVisible()) ||
+    (await page.evaluate(() => !!navigator.serviceWorker?.controller))
+  )
+    throw new Error("The retained priced calendar is unavailable.");
+  phase("calendar navigation");
+  await moveCalendar(page, month(request.departure.from), check, ready);
+  if (ready()) return;
+  phase("trip duration");
+  await setDuration(page, request.nights, check);
+}
+
 async function moveCalendar(page, target, check, ready) {
   let prior;
   for (let i = 0; i < 14; i++) {

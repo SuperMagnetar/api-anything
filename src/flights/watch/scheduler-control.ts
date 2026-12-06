@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 
 export const schedulerLimits = {
   minimumGapMs: 180_000,
@@ -7,6 +8,11 @@ export const schedulerLimits = {
   routeSpacingHours: { high: 3, normal: 6, low: 12 },
   minimumRefreshDays: { high: 7, normal: 10, low: 14 },
 };
+export const monitoringLimitsSchema = z.object({
+  dailyAttempts: z.number().int().min(1).max(schedulerLimits.dailyAttempts),
+  minimumGapMs: z.number().int().multipleOf(1000).min(schedulerLimits.minimumGapMs).max(86_400_000),
+  reuseRouteSessions: z.boolean(),
+});
 export type SchedulerMode = "stopped" | "paused" | "running";
 
 export function initScheduler(db: DatabaseSync) {
@@ -24,6 +30,9 @@ export function initScheduler(db: DatabaseSync) {
       request TEXT NOT NULL, result TEXT
     );
     CREATE INDEX IF NOT EXISTS calendar_scheduler_attempt_time ON calendar_scheduler_attempts(started_ms);
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_limits (
+      id INTEGER PRIMARY KEY CHECK (id = 1), settings TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS calendar_scheduler_service (
       id INTEGER PRIMARY KEY CHECK (id = 1), heartbeat_ms INTEGER NOT NULL
     );
@@ -33,6 +42,24 @@ export function initScheduler(db: DatabaseSync) {
 
 export function schedulerControl(db: DatabaseSync, mode: SchedulerMode) {
   db.prepare("UPDATE calendar_scheduler SET mode = ? WHERE id = 1").run(mode);
+}
+
+export function getMonitoringLimits(db: DatabaseSync) {
+  const row = db.prepare("SELECT settings FROM calendar_scheduler_limits WHERE id=1").get();
+  return {
+    ...schedulerLimits,
+    reuseRouteSessions: false,
+    ...(row ? monitoringLimitsSchema.parse(JSON.parse(String(row.settings))) : {}),
+  };
+}
+
+export function setMonitoringLimits(db: DatabaseSync, input: unknown) {
+  const settings = monitoringLimitsSchema.parse(input);
+  db.prepare(`
+    INSERT INTO calendar_scheduler_limits VALUES (1, ?)
+    ON CONFLICT(id) DO UPDATE SET settings=excluded.settings
+  `).run(JSON.stringify(settings));
+  return getMonitoringLimits(db);
 }
 
 export function schedulerStatus(db: DatabaseSync, now: number) {
@@ -53,6 +80,10 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
       SUM(COALESCE(json_extract(result,'$.assets'),0)) AS assetRequests,
       SUM(COALESCE(json_extract(result,'$.documents'),0)) AS documentRequests,
       SUM(COALESCE(json_extract(result,'$.policyRequests'),0)) AS policyRequests,
+      SUM(COALESCE(json_extract(result,'$.tabStarts'),0)) AS tabStarts,
+      SUM(COALESCE(json_extract(result,'$.browserStarts'),0)) AS browserStarts,
+      SUM(COALESCE(json_extract(result,'$.reusedTab'),0)) AS reusedTabs,
+      AVG(json_extract(result,'$.setupMs')) AS meanSetupMs,
       SUM(CASE WHEN result IS NULL OR json_extract(result,'$.metered')=0
         OR json_extract(result,'$.status')='interrupted' THEN 1 ELSE 0 END) AS unmeteredAttempts,
       AVG((SELECT MAX(COALESCE(json_extract(c.value,'$.elapsedMs'), r.elapsed_ms))
@@ -87,7 +118,7 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
   return {
     ...control,
     serviceOnline: control.heartbeatMs > now - schedulerLimits.heartbeatMaxAgeMs,
-    limits: schedulerLimits,
+    limits: getMonitoringLimits(db),
     totals,
     recent,
     upcoming,
