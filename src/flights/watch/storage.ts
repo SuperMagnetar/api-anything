@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
+  CALENDAR_WINDOW_DAYS,
   type CalendarRequest,
   type CalendarSource,
   calendarRequestSchema,
@@ -85,6 +86,12 @@ export class CalendarWatchStore {
         `);
       }
       db.exec("CREATE INDEX IF NOT EXISTS calendar_watch_jobs_ready ON calendar_watch_jobs(status, id)");
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS calendar_watch_passive (
+          job_id INTEGER PRIMARY KEY REFERENCES calendar_watch_jobs(id),
+          provider TEXT NOT NULL, coverage TEXT NOT NULL DEFAULT '{}'
+        );
+      `);
     });
   }
 
@@ -187,6 +194,127 @@ export class CalendarWatchStore {
     return (this.db.prepare("SELECT * FROM calendar_watch_jobs ORDER BY id").all() as unknown as JobRow[]).map(job);
   }
 
+  /** Queue one operator-selected window. Recent completed observations can satisfy it locally. */
+  queuePassiveWindow(watchId: string, input: CalendarRequest, provider: string, now = Date.now()) {
+    const request = calendarRequestSchema.parse(input);
+    const sourceProvider = providerIdSchema.parse(provider);
+    const sweep = isoDate(Math.floor(now / 86_400_000));
+    return this.#transaction(() => {
+      const watch = this.list().find((candidate) => candidate.id === watchId);
+      if (
+        !watch?.enabled ||
+        watch.departureDate ||
+        request.mode !== "fixed-duration" ||
+        request.origin !== watch.discoveryAirport ||
+        request.destination !== watch.destination ||
+        request.adults !== watch.adults ||
+        request.currency !== watch.currency ||
+        request.cabin !== watch.cabin ||
+        request.nights < watch.minNights ||
+        request.nights > watch.maxNights ||
+        request.departure.from < sweep ||
+        epochDay(request.departure.through) + request.nights > epochDay(sweep) + watch.bookingHorizonDays ||
+        epochDay(request.departure.through) - epochDay(request.departure.from) >= CALENDAR_WINDOW_DAYS
+      )
+        throw new Error("Select one eligible window for the enabled watch.");
+      const rows = this.db
+        .prepare(`
+        SELECT j.id, j.request, j.sweep, p.provider FROM calendar_watch_jobs j
+        LEFT JOIN calendar_watch_passive p ON p.job_id = j.id
+        WHERE j.watch_id = ? AND j.source = 'live' AND j.kind = 'discovery'
+          AND (j.sweep = ? OR j.status = 'queued')
+      `)
+        .all(watchId, sweep) as { id: number; request: string; sweep: string; provider: string | null }[];
+      const encoded = JSON.stringify(request);
+      const existing = rows.find((row) => row.request === encoded && row.provider === sourceProvider);
+      if (existing) return { jobId: existing.id, reused: true };
+      const next = this.nextSweepDate(watch, "live");
+      if (
+        rows.length >= watch.maxCalendarSearches ||
+        (next && next > sweep && !rows.some((row) => row.sweep === sweep))
+      )
+        throw new Error("The watch's live search budget or refresh interval has been reached.");
+      if (!this.#insert(watch, sweep, { kind: "discovery", request }, "live"))
+        throw new Error("This window already belongs to another live job.");
+      const { id } = this.db.prepare("SELECT last_insert_rowid() AS id").get() as { id: number };
+      this.db.prepare("INSERT INTO calendar_watch_passive(job_id, provider) VALUES (?, ?)").run(id, sourceProvider);
+      this.db.prepare("UPDATE calendar_watch_jobs SET outcome = 'awaiting-browser' WHERE id = ?").run(id);
+      const recent = this.db
+        .prepare(`
+        SELECT id FROM calendar_runs
+        WHERE provider = ? AND source = 'live' AND status IN ('complete', 'empty') AND request_json = ?
+          AND observed_at_ms BETWEEN ? AND ? ORDER BY observed_at_ms DESC LIMIT 1
+      `)
+        .get(sourceProvider, encoded, now - 15 * 60_000, now) as { id: number } | undefined;
+      const match = recent ? this.#matchPassive(recent.id).find((entry) => entry.jobId === id) : undefined;
+      return { jobId: id, reused: false, ...(match ? { matched: match } : {}) };
+    });
+  }
+
+  matchPassiveCalendar(runId: number, coveredDates?: readonly string[]) {
+    return this.#transaction(() => this.#matchPassive(runId, coveredDates));
+  }
+
+  #matchPassive(runId: number, coveredDates?: readonly string[]) {
+    const run = this.db
+      .prepare(`
+      SELECT provider, request_json AS request, status FROM calendar_runs WHERE id = ? AND source = 'live'
+    `)
+      .get(wholeAmount.parse(runId)) as { provider: string; request: string; status: string } | undefined;
+    if (!run || !["complete", "empty", "partial"].includes(run.status)) return [];
+    const request = calendarRequestSchema.parse(JSON.parse(run.request));
+    if (request.mode !== "fixed-duration") return [];
+    const days = (from: string, through: string) =>
+      Array.from({ length: epochDay(through) - epochDay(from) + 1 }, (_, i) => isoDate(epochDay(from) + i));
+    const seen = new Set(
+      coveredDates ?? (run.status === "partial" ? [] : days(request.departure.from, request.departure.through)),
+    );
+    const pending = this.db
+      .prepare(`
+      SELECT j.request, p.job_id AS id, p.coverage FROM calendar_watch_passive p
+      JOIN calendar_watch_jobs j ON j.id = p.job_id JOIN calendar_watches w ON w.id = j.watch_id
+      WHERE p.provider = ? AND j.source = 'live' AND j.kind = 'discovery' AND j.status = 'queued'
+        AND json_extract(w.settings, '$.enabled') = 1
+    `)
+      .all(run.provider) as { id: number; request: string; coverage: string }[];
+    return pending.flatMap((row) => {
+      const target = calendarRequestSchema.parse(JSON.parse(row.request));
+      if (
+        target.mode !== "fixed-duration" ||
+        target.origin !== request.origin ||
+        target.destination !== request.destination ||
+        target.nights !== request.nights ||
+        target.adults !== request.adults ||
+        target.cabin !== request.cabin ||
+        target.currency !== request.currency
+      )
+        return [];
+      const expected = days(target.departure.from, target.departure.through);
+      const coverage = JSON.parse(row.coverage) as Record<string, number>;
+      let added = 0;
+      for (const day of expected) {
+        if (seen.has(day) && day >= request.departure.from && day <= request.departure.through && !coverage[day]) {
+          coverage[day] = runId;
+          added++;
+        }
+      }
+      if (!added) return [];
+      const missing = expected.filter((day) => !coverage[day]);
+      const covered = expected.length - missing.length;
+      this.db
+        .prepare("UPDATE calendar_watch_passive SET coverage = ? WHERE job_id = ?")
+        .run(JSON.stringify(coverage), row.id);
+      this.db
+        .prepare("UPDATE calendar_watch_jobs SET status = ?, outcome = ? WHERE id = ?")
+        .run(
+          missing.length ? "queued" : "done",
+          `${missing.length ? "partial" : "complete"} ${covered}/${expected.length}`,
+          row.id,
+        );
+      return [{ jobId: row.id, runId, covered, missing, responseStatus: run.status }];
+    });
+  }
+
   claimNext(watchId?: string, source: CalendarSource = "synthetic"): WatchJob | undefined {
     const target = providerIdSchema.optional().parse(watchId) ?? null;
     const row = this.db
@@ -195,6 +323,7 @@ export class CalendarWatchStore {
       WHERE id = (SELECT calendar_watch_jobs.id FROM calendar_watch_jobs
         JOIN calendar_watches ON calendar_watches.id = watch_id
         WHERE status = 'queued' AND source = ? AND (? IS NULL OR watch_id = ?)
+          AND NOT EXISTS (SELECT 1 FROM calendar_watch_passive WHERE job_id = calendar_watch_jobs.id)
           AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1
         ORDER BY CASE json_extract(settings, '$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END,
           calendar_watch_jobs.id LIMIT 1)

@@ -893,3 +893,42 @@ precedence over a simulated quote for the same pair, including when the genuine
 quote is partial or stale. Calendar cells carry visible LIVE, CAP or SIM labels
 for live observations, imported captures or simulations. History retains all
 sources as distinct series.
+
+#### Passive discovery queue pilot
+
+The captured pricing request is a POST to
+`/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetCalendarPicker`.
+Exact-date shopping uses `GetShoppingResults` under the same internal RPC
+prefix. The interactive flight search document is `/travel/flights/search`.
+Google's published crawler instructions list the document path and do not
+name either RPC. The omission is insufficient to establish permission for
+direct RPC automation. Native calendar execution remains restricted to its
+existing offline transport. [Google instructions](https://www.google.com/robots.txt)
+[Google terms](https://policies.google.com/terms?hl=en-US)
+
+Queue one fixed-duration, one-adult economy USD window for an enabled watch:
+
+```sh
+node --import tsx examples/passive-calendar.mjs --queue /private/path/flights.sqlite \
+  okc-zqn 2027-04-01 2027-05-31 12
+```
+
+The command starts no browser action. It reuses an exact, completed passive
+observation up to 15 minutes old, otherwise the job awaits ordinary browsing
+in the attached tab. Duplicate requests return the existing job. Different
+observed windows can contribute overlapping date coverage if provider,
+route, party, cabin, currency and duration match. A checked date without a
+fare counts as covered. Incomplete response framing, browser-cache hits,
+cancellations, synthetic data and mismatched requests cannot complete jobs.
+Coverage records the source run ID per date. The collector reports missing
+dates when a job advances, and Search Queue shows covered and total counts.
+
+The command preserves the watch's budget and refresh checks. Completed HTTP
+access and rate responses are classified and recorded through the existing
+cooldown path. Neither queued jobs nor partial responses trigger retries or
+external requests. Passive jobs stay outside automated worker claims and
+do not enqueue verification.
+
+The running database pilot completed job 53 with observation 75 from the
+user's earlier browsing. It linked 61 prices for 61 dates, zero missing, at
+12 nights. A second submission reused job 53.

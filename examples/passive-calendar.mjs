@@ -9,6 +9,7 @@ import { claim } from "../src/lock.ts";
 
 const picker = "/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetCalendarPicker";
 const limit = 1_048_576;
+const provider = "google-flights-passive";
 
 export function calendarRequestFromForm(form, currency) {
   if (typeof form !== "string" || form.length > 65_536 || currency !== "USD") return;
@@ -50,6 +51,8 @@ export function calendarFromBody(request, body, observedAtMs) {
   return {
     response: { ...result, status, observedAtMs, ...(status === "partial" ? { quotes: result.quotes ?? [] } : {}) },
     covered: seen.size,
+    coveredDates: [...seen],
+    framesComplete: result.status !== "partial",
     expected,
   };
 }
@@ -111,6 +114,8 @@ async function collect(db, currency) {
     } else if (method === "Network.responseReceived") {
       const response = p.response;
       row.status = response.status;
+      const retry = Object.entries(response.headers ?? {}).find(([key]) => key.toLowerCase() === "retry-after");
+      if (typeof retry?.[1] === "string") row.retryAfter = { "retry-after": retry[1] };
       row.protocol = /^(h[23]|http\/1\.[01])$/.test(response.protocol) ? response.protocol : "other";
       row.cached ||= response.fromDiskCache || response.fromServiceWorker || response.fromPrefetchCache;
     } else if (method === "Network.loadingFailed") {
@@ -121,13 +126,23 @@ async function collect(db, currency) {
     } else if (method === "Network.loadingFinished") {
       requests.delete(id);
       const report = { status: row.status, protocol: row.protocol, transferBytes: p.encodedDataLength };
-      if (row.cached || row.status !== 200 || p.encodedDataLength > limit) {
+      if (row.cached || !row.status || p.encodedDataLength > limit) {
         console.log(JSON.stringify({ ...report, outcome: row.cached ? "browser-cache" : "skipped" }));
         return;
       }
       const request = await row.request;
       if (!request) {
         console.log(JSON.stringify({ ...report, outcome: "unsupported-request" }));
+        return;
+      }
+      if (row.status !== 200) {
+        const failure = parseCalendarResponse(request, { status: row.status, body: "", headers: row.retryAfter });
+        if (
+          failure.status === "rate-limited" ||
+          (failure.status === "unavailable" && failure.reason === "access-required")
+        )
+          store.calendar.record(provider, request, failure, { source: "live", checkedAtMs: Date.now(), elapsedMs: 0 });
+        console.log(JSON.stringify({ ...report, outcome: failure.status }));
         return;
       }
       const body = await send("Network.getResponseBody", { requestId: id }, session);
@@ -142,15 +157,18 @@ async function collect(db, currency) {
         return;
       }
       const { response, covered, expected } = parsed;
-      const saved = store.calendar.record("google-flights-passive", request, response, {
+      const saved = store.calendar.record(provider, request, response, {
         source: "live",
         checkedAtMs,
         elapsedMs,
       });
+      const jobs = parsed.framesComplete ? store.watches.matchPassiveCalendar(saved.id, parsed.coveredDates) : [];
       console.log(
         JSON.stringify({
           ...report,
           outcome: response.status,
+          framesComplete: parsed.framesComplete,
+          jobs,
           runId: saved.id,
           covered,
           expected,
@@ -204,11 +222,44 @@ async function collect(db, currency) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  await collect(process.argv[2], process.argv[3]).catch(() => {
-    console.error(
-      "Calendar collector could not start. Check the existing database, USD argument, loopback CDP endpoint, and single tab.",
+function queue(db, watchId, from, through, nights) {
+  if (!db || !statSync(db).isFile()) throw new Error("Use an existing Fare Atlas database.");
+  const store = new FlightStore(db);
+  try {
+    const watch = store.watches.list().find((entry) => entry.id === watchId);
+    if (watch?.adults !== 1 || watch.currency !== "USD" || watch.cabin !== "economy")
+      throw new Error("Select a one-adult economy USD watch.");
+    const now = Date.now();
+    if ((store.providerTiming(provider).cooldownUntilMs ?? 0) > now)
+      throw new Error("The passive calendar provider is in cooldown.");
+    const queued = store.watches.queuePassiveWindow(
+      watchId,
+      {
+        origin: watch.discoveryAirport,
+        destination: watch.destination,
+        adults: watch.adults,
+        currency: watch.currency,
+        cabin: watch.cabin,
+        mode: "fixed-duration",
+        nights: Number(nights),
+        departure: { from, through },
+      },
+      provider,
+      now,
     );
-    process.exitCode = 1;
-  });
+    console.log(JSON.stringify(queued));
+  } finally {
+    store.close();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv[2] === "--queue") queue(...process.argv.slice(3));
+  else
+    await collect(process.argv[2], process.argv[3]).catch(() => {
+      console.error(
+        "Calendar collector could not start. Check the existing database, USD argument, loopback CDP endpoint, and single tab.",
+      );
+      process.exitCode = 1;
+    });
 }

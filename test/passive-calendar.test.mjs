@@ -79,3 +79,61 @@ test("passive calendar preserves exact 12-night pairs, coverage and dashboard hi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("passive discovery joins manual coverage, reuses completed evidence and isolates synthetic jobs", () => {
+  const state = new DashboardState(":memory:", true, () => Date.parse("2026-12-06"), true);
+  try {
+    const watch = state.store.watches.list().find((entry) => entry.destination === "ZQN");
+    const now = Date.parse("2026-12-06");
+    const request = {
+      origin: "OKC",
+      destination: "ZQN",
+      adults: 1,
+      currency: "USD",
+      cabin: "economy",
+      mode: "fixed-duration",
+      nights: 12,
+      departure: { from: "2027-04-01", through: "2027-04-02" },
+    };
+    const provider = "google-flights-passive";
+    const save = (input, source, status, quotes = []) =>
+      state.store.calendar.record(
+        provider,
+        input,
+        { status, quotes, observedAtMs: now },
+        { checkedAtMs: now, elapsedMs: 1, source },
+      );
+    state.store.watches.enqueue("2026-12-06", watch.id);
+    const queued = state.store.watches.queuePassiveWindow(watch.id, request, provider, now);
+    assert.deepEqual(state.store.watches.queuePassiveWindow(watch.id, request, provider, now), {
+      jobId: queued.jobId,
+      reused: true,
+    });
+    assert.equal(state.store.watches.claimNext(watch.id, "live"), undefined);
+    assert.deepEqual(
+      state.store.watches.matchPassiveCalendar(save(request, "synthetic", "partial").id, ["2027-04-01"]),
+      [],
+    );
+    assert.deepEqual(
+      state.store.watches.matchPassiveCalendar(save({ ...request, nights: 11 }, "live", "partial").id, ["2027-04-01"]),
+      [],
+    );
+    const first = save(request, "live", "partial");
+    assert.deepEqual(state.store.watches.matchPassiveCalendar(first.id, ["2027-04-01"])[0].missing, ["2027-04-02"]);
+    assert.deepEqual(state.store.watches.matchPassiveCalendar(first.id, ["2027-04-01"]), []);
+    const second = save(request, "live", "partial");
+    assert.deepEqual(state.store.watches.matchPassiveCalendar(second.id, ["2027-04-02"])[0].missing, []);
+    assert.equal(state.store.watches.jobs().find((job) => job.id === queued.jobId).outcome, "complete 2/2");
+    assert.ok(
+      state.store.watches
+        .jobs()
+        .filter((job) => job.source === "synthetic")
+        .every((job) => job.status === "queued"),
+    );
+    const cached = { ...request, departure: { from: "2027-05-01", through: "2027-05-01" } };
+    const run = save(cached, "live", "empty");
+    assert.equal(state.store.watches.queuePassiveWindow(watch.id, cached, provider, now).matched.runId, run.id);
+  } finally {
+    state.close();
+  }
+});
