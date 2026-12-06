@@ -52,6 +52,7 @@ export function documentKind(url) {
   if (url?.origin !== host) return "other-origin";
   if (url.pathname === landing)
     return url.searchParams.has("tfs") || url.searchParams.has("tfu") ? "route-state-landing" : "plain-landing";
+  if (url.pathname === `${landing}/unsupported`) return "unsupported";
   if (url.pathname.startsWith(`${landing}/search`)) return "flight-search";
   if (url.pathname.startsWith("/sorry/")) return "challenge";
   return "other-google-page";
@@ -77,7 +78,8 @@ function landingRequest(url) {
   );
 }
 
-function refusedNavigation(url) {
+export function refusedNavigation(url) {
+  if (documentKind(url) === "unsupported") return "Browser access restricted by the Flights unsupported page.";
   if (url?.origin === "https://consent.google.com") return "Browser consent interstitial; human action required.";
   if (url?.origin === "https://accounts.google.com") return "Browser sign-in interstitial; human action required.";
   if (url?.origin === host && url.pathname.startsWith("/travel/flights/search"))
@@ -146,6 +148,10 @@ export function matchesCalendar(input, selected) {
     input.departure.from <= selected.departure.through &&
     input.departure.through >= selected.departure.from
   );
+}
+
+export function coversCalendarAnchor(request, date) {
+  return request?.mode === "fixed-duration" && request.departure.from <= date && date <= request.departure.through;
 }
 
 function batchArgument(url, method, form, rpcId) {
@@ -266,9 +272,21 @@ async function run(file, watchId, from, through, nights, mode) {
     if (pages.length !== 1 || page.url() !== "about:blank")
       throw new Error("Start a fresh dedicated Chromium tab at about:blank.");
     job = store.watches.queuePassiveWindow(watchId, selected, provider, now);
-    const jobState = () => store.watches.jobs().find((entry) => entry.id === job.jobId);
+    const jobState = () => store.watches.job(job.jobId);
     const done = () => jobState()?.status === "done";
     if (done()) return { jobId: job.jobId, sent, status: "cached", outcome: jobState().outcome };
+    const missing = store.watches.passiveMissingDates(job.jobId, selected);
+    const goal =
+      mode === "--missing" && missing.length
+        ? { ...selected, departure: { from: missing[0], through: missing.at(-1) } }
+        : selected;
+    const anchor = mode === "--missing" ? goal.departure.through : undefined;
+    const browse = anchor
+      ? {
+          ...goal,
+          departure: { from: missing.find((date) => date.slice(0, 7) === anchor.slice(0, 7)), through: anchor },
+        }
+      : goal;
     cdp = await page.context().newCDPSession(page);
     const { frameTree } = await cdp.send("Page.getFrameTree");
     const mainFrame = frameTree.frame.id;
@@ -325,7 +343,11 @@ async function run(file, watchId, from, through, nights, mode) {
           return;
         }
         if (denied || (event.redirectedRequestId && !document)) {
-          if (topLevel) stop = refusedNavigation(url);
+          if (topLevel)
+            stop =
+              denied === "robots-disallow" || denied === "robots-unavailable"
+                ? `Navigation stopped by ${denied}.`
+                : refusedNavigation(url);
           if (topLevel && handoff) handoff.navigation = documentKind(url);
           decision(false, denied ?? "application-resource-redirect");
           await fail();
@@ -365,14 +387,15 @@ async function run(file, watchId, from, through, nights, mode) {
           const today = Math.floor(Date.now() / 86_400_000);
           admit =
             sent === 0 &&
-            matchesCalendar(request, selected) &&
+            matchesCalendar(request, goal) &&
+            (!anchor || coversCalendarAnchor(request, anchor)) &&
             epochDay(request.departure.from) >= today &&
             epochDay(request.departure.through) + request.nights <= today + watch.bookingHorizonDays;
           if (admit) sent++;
           reason =
             sent > 0
               ? "application-calendar-budget"
-              : !matchesCalendar(request, selected)
+              : !matchesCalendar(request, goal) || (anchor && !coversCalendarAnchor(request, anchor))
                 ? "application-calendar-request-mismatch"
                 : "application-watch-horizon";
         } else if (!stop && isAirportLookup(url, method, event.request.postData, phase)) {
@@ -411,12 +434,16 @@ async function run(file, watchId, from, through, nights, mode) {
     check();
     if (await page.evaluate(() => !!navigator.serviceWorker?.controller))
       throw new Error("A controlling service worker makes the request budget unverifiable.");
+    const challenge = page
+      .getByText(/unusual traffic|verify you are human|too many requests|^verifying(?:\.{3}|…)?$/i)
+      .first();
     const waitForLanding = async () => {
       phase = "landing readiness";
       const airportEditor = page.locator('input[aria-label^="Where from?"]:visible').first();
       const deadline = Date.now() + 8000;
       for (;;) {
         check();
+        if (await challenge.isVisible()) throw new Error("Browser access challenge.");
         if ((await airportEditor.isVisible()) && Date.now() - lastLandingCommit >= 900) return;
         if (Date.now() >= deadline) throw new Error("The landing-page airport editor did not settle.");
         await page.waitForTimeout(150);
@@ -425,7 +452,7 @@ async function run(file, watchId, from, through, nights, mode) {
     const configure = () =>
       configureCalendar(
         page,
-        selected,
+        browse,
         check,
         () => sent > 0,
         (step) => {
@@ -483,13 +510,7 @@ async function run(file, watchId, from, through, nights, mode) {
     }
     for (let i = 0; i < 120 && !done() && !stop; i++) {
       if ((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()) stop = "Provider entered cooldown.";
-      if (
-        await page
-          .getByText(/unusual traffic|verify you are human|too many requests/i)
-          .first()
-          .isVisible()
-      )
-        stop = "Browser access challenge.";
+      if (await challenge.isVisible()) stop = "Browser access challenge.";
       if (!sent && i >= 11) break;
       await page.waitForTimeout(250);
     }
@@ -563,7 +584,10 @@ async function run(file, watchId, from, through, nights, mode) {
     };
   } finally {
     // End this dedicated tab while the guard is still attached.
-    if (cdp) await cdp.send("Page.close").catch(() => {});
+    if (cdp) {
+      if (mode === "--missing" && !stop) await cdp.send("Target.createTarget", { url: "about:blank" }).catch(() => {});
+      await cdp.send("Page.close").catch(() => {});
+    }
     await browser?.close().catch(() => {});
     release?.();
     store.close();

@@ -9,6 +9,7 @@ import {
   isoDate,
   MAX_PASSIVE_CALENDAR_DAYS,
 } from "../calendar/model.js";
+import { calendarMarketKey } from "../calendar/storage.js";
 import { type FlightSearchRequest, flightRequestSchema, providerIdSchema, wholeAmount } from "../model.js";
 import {
   type CalendarWatch,
@@ -194,8 +195,15 @@ export class CalendarWatchStore {
     return (this.db.prepare("SELECT * FROM calendar_watch_jobs ORDER BY id").all() as unknown as JobRow[]).map(job);
   }
 
+  job(id: number): WatchJob | undefined {
+    const row = this.db.prepare("SELECT * FROM calendar_watch_jobs WHERE id = ?").get(id) as unknown as
+      | JobRow
+      | undefined;
+    return row && job(row);
+  }
+
   /** Queue one operator-selected window. Recent completed observations can satisfy it locally. */
-  queuePassiveWindow(watchId: string, input: CalendarRequest, provider: string, now = Date.now()) {
+  queuePassiveWindow(watchId: string, input: CalendarRequest, provider: string, now = Date.now(), cycle?: string) {
     const request = calendarRequestSchema.parse(input);
     const sourceProvider = providerIdSchema.parse(provider);
     const sweep = isoDate(Math.floor(now / 86_400_000));
@@ -229,9 +237,19 @@ export class CalendarWatchStore {
       const existing = rows.find((row) => row.request === encoded && row.provider === sourceProvider);
       if (existing) return { jobId: existing.id, reused: true };
       const next = this.nextSweepDate(watch, "live");
+      const continuing =
+        cycle &&
+        cycle < sweep &&
+        this.db
+          .prepare(`
+        SELECT 1 FROM calendar_watch_jobs j JOIN calendar_watch_passive p ON p.job_id=j.id
+        WHERE j.watch_id=? AND j.source='live' AND j.kind='discovery' AND p.provider=?
+          AND j.sweep BETWEEN ? AND ? LIMIT 1
+      `)
+          .get(watchId, sourceProvider, cycle, sweep);
       if (
-        rows.length >= watch.maxCalendarSearches ||
-        (next && next > sweep && !rows.some((row) => row.sweep === sweep))
+        rows.filter((row) => !cycle || row.sweep === sweep).length >= watch.maxCalendarSearches ||
+        (next && next > sweep && !continuing && !rows.some((row) => row.sweep === sweep))
       )
         throw new Error("The watch's live search budget or refresh interval has been reached.");
       if (!this.#insert(watch, sweep, { kind: "discovery", request }, "live"))
@@ -242,17 +260,59 @@ export class CalendarWatchStore {
       const recent = this.db
         .prepare(`
         SELECT id FROM calendar_runs
-        WHERE provider = ? AND source = 'live' AND status IN ('complete', 'empty') AND request_json = ?
-          AND observed_at_ms BETWEEN ? AND ? ORDER BY rounded_ui ASC, observed_at_ms DESC LIMIT 1
+        WHERE provider = ? AND source = 'live' AND status IN ('complete', 'empty')
+          AND market = ? AND json_extract(request_json, '$.mode') = 'fixed-duration'
+          AND json_extract(request_json, '$.nights') = ?
+          AND json_extract(request_json, '$.departure.from') <= ?
+          AND json_extract(request_json, '$.departure.through') >= ?
+          AND observed_at_ms BETWEEN ? AND ?
+        ORDER BY rounded_ui ASC, observed_at_ms DESC LIMIT 16
       `)
-        .get(sourceProvider, encoded, now - 15 * 60_000, now) as { id: number } | undefined;
-      const match = recent ? this.#matchPassive(recent.id).find((entry) => entry.jobId === id) : undefined;
+        .all(
+          sourceProvider,
+          calendarMarketKey(request),
+          request.nights,
+          request.departure.through,
+          request.departure.from,
+          now - 15 * 60_000,
+          now,
+        ) as { id: number }[];
+      let match: ReturnType<CalendarWatchStore["matchPassiveCalendar"]>[number] | undefined;
+      for (const run of recent) {
+        match = this.#matchPassive(run.id).find((entry) => entry.jobId === id) ?? match;
+        if (match && !match.missing.length) break;
+      }
       return { jobId: id, reused: false, ...(match ? { matched: match } : {}) };
     });
   }
 
   matchPassiveCalendar(runId: number, coveredDates?: readonly string[]) {
     return this.#transaction(() => this.#matchPassive(runId, coveredDates));
+  }
+
+  notePassiveFailure(jobId: number, reason: string): void {
+    this.db
+      .prepare(`
+      UPDATE calendar_watch_jobs SET outcome = CASE WHEN outcome LIKE 'partial %' THEN substr(outcome || ' · ', 1, instr(outcome || ' · ', ' · ') + 2) || ?
+        ELSE ? END
+      WHERE id = ? AND source = 'live' AND status = 'queued'
+        AND EXISTS (SELECT 1 FROM calendar_watch_passive WHERE job_id = ?)
+    `)
+      .run(reason, reason, jobId, jobId);
+  }
+
+  passiveMissingDates(jobId: number, input: CalendarRequest): string[] {
+    const request = calendarRequestSchema.parse(input);
+    if (request.mode !== "fixed-duration") return [];
+    const row = this.db.prepare("SELECT coverage FROM calendar_watch_passive WHERE job_id = ?").get(jobId) as
+      | { coverage: string }
+      | undefined;
+    if (!row) return [];
+    const coverage = JSON.parse(row.coverage) as Record<string, number>;
+    const start = epochDay(request.departure.from);
+    return Array.from({ length: epochDay(request.departure.through) - start + 1 }, (_, i) => isoDate(start + i)).filter(
+      (date) => !coverage[date],
+    );
   }
 
   #matchPassive(runId: number, coveredDates?: readonly string[]) {

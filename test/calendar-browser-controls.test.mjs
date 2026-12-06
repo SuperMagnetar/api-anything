@@ -4,10 +4,12 @@ import { chromium } from "playwright-core";
 import { configureCalendar, displayedMonth } from "../examples/calendar-browser-controls.mjs";
 import {
   airportMetadataCodes,
+  coversCalendarAnchor,
   documentKind,
   genericRules,
   isAirportLookup,
   matchesCalendar,
+  refusedNavigation,
 } from "../examples/calendar-browser-discovery.mjs";
 import { browserChoice } from "../src/browser.ts";
 
@@ -40,6 +42,16 @@ test("calendar browser guard distinguishes the landing, search document and matc
     matchesCalendar({ ...request, departure: { from: "2027-06-01", through: "2027-06-30" } }, request),
     false,
   );
+});
+
+test("calendar anchor excludes an earlier overlapping prefetch and unsupported navigation is explicit", () => {
+  const earlier = { ...request, departure: { from: "2027-03-01", through: "2027-04-30" } };
+  assert.equal(matchesCalendar(earlier, request), true);
+  assert.equal(coversCalendarAnchor(earlier, "2027-05-31"), false);
+  assert.equal(coversCalendarAnchor(request, "2027-05-31"), true);
+  const redirect = new URL("https://www.google.com/travel/flights/unsupported?opaque=value");
+  assert.equal(documentKind(redirect), "unsupported");
+  assert.equal(refusedNavigation(redirect), "Browser access restricted by the Flights unsupported page.");
 });
 
 test("autocomplete permits only the one observed airport lookup in its own setup phase", () => {

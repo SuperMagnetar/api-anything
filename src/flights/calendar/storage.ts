@@ -14,7 +14,7 @@ import {
 
 type CalendarMarket = Pick<CalendarRequest, "origin" | "destination" | "adults" | "currency" | "cabin">;
 const ACCESS_COOLDOWN_MS = 600_000;
-const marketKey = ({ origin, destination, adults, currency, cabin }: CalendarMarket) =>
+export const calendarMarketKey = ({ origin, destination, adults, currency, cabin }: CalendarMarket) =>
   JSON.stringify([origin, destination, adults, currency, cabin]);
 
 export interface CalendarObservation {
@@ -150,7 +150,7 @@ export class CalendarHistory {
       `)
         .run(
           id,
-          marketKey(request),
+          calendarMarketKey(request),
           JSON.stringify(request),
           wholeAmount.parse(checkedAtMs),
           wholeAmount.parse(elapsedMs),
@@ -245,7 +245,7 @@ export class CalendarHistory {
     `)
       .all(
         providerIdSchema.parse(provider),
-        marketKey(request),
+        calendarMarketKey(request),
         dates.departureDate,
         dates.returnDate,
         wholeAmount.parse(beforeRunId),

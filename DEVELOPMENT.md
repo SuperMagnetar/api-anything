@@ -1248,3 +1248,103 @@ their accessible name, so the selector checks both and verifies the
 collapsed airport field. The local suite covers that variation and a
 competing Departure field. The live priced calendar's duration controls
 are selected within their own two-button group.
+
+### Opt-in Chromium scheduler
+
+The scheduler uses the existing Fare Atlas SQLite database, guarded Chromium
+driver, passive collector and watch queue. It builds adjacent-month windows
+using calendar dates and the watch's rolling horizon, with one fixed duration
+per operation. The default plan spans 10–14 nights with a 300-day return-date
+limit. The driver supports enabled one-adult Economy USD watches. Status
+lists enabled watches outside that scope. Calendar jobs and observations use
+live provenance throughout. Comparison jobs use the existing AND/OR rules
+and precise, complete, live history. A qualifying fare queues configured
+secondary airports and destination alternatives, subject to the existing
+comparison budget. These exact-date jobs wait for a permitted verifier.
+
+SQLite keeps each watch's cycle, cursor, retry count and refresh time,
+scheduler mode and pacing, plus a record of each attempt and its outcome.
+Priority and last execution determine ordering among due watches. The
+scheduler reuses completed jobs and can fill newly queued jobs from
+overlapping live observations fresh within 15 minutes. It uses the last
+missing date to anchor calendar navigation and reject prefetches confined
+to the preceding month. Incomplete windows get at most one paced follow-up
+within the watch search budget. In-band provider errors are recorded without
+retrying the same window. An access rejection, challenge, rate limit,
+persistent cooldown, or two consecutive provider-error responses pauses
+execution. There is a 30-second minimum gap after each operation as well as
+the existing watch and provider pacing. The driver keeps its existing
+one-calendar-POST budget and separate airport lookup and asset budgets.
+
+Run these from the repository as the account that owns the DB. A bounded
+run attempts at most one window per selected destination. Use
+`--window YYYY-MM-DD --nights N` to pick a particular planned pilot window.
+The foreground worker stays off until invoked with `start --live`.
+A crash preserves progress and requires explicit relaunch. Pause and stop
+take effect before the next attempt and let an in-flight guarded attempt
+finish within its deadline. Each operation gets a fresh guarded tab in the
+same isolated Chromium process. The collector attaches only to that tab,
+and the driver closes it while its guard is still active.
+
+```sh
+DB=/path/to/existing/fare-atlas.sqlite
+xvfb-run -a node --import tsx examples/calendar-scheduler.mjs "$DB" once --live --watch okc-zqn --watch okc-muc --max 2
+xvfb-run -a node --import tsx examples/calendar-scheduler.mjs "$DB" start --live
+node --import tsx examples/calendar-scheduler.mjs "$DB" status
+node --import tsx examples/calendar-scheduler.mjs "$DB" pause
+node --import tsx examples/calendar-scheduler.mjs "$DB" stop
+```
+
+#### Technical references
+
+[SerpApi's exact-date contract](https://serpapi.com/google-flights-api)
+separates airport identifiers, dates and cabin from the optional deeper
+search. Its [calendar contract](https://serpapi.com/google-flights-calendar-api)
+returns date pairs and indicative prices alongside an independent search
+status. [Autocomplete](https://serpapi.com/google-flights-autocomplete-api)
+separates city and region suggestions from nested IATA airports, consistent
+with the existing driver requiring the exact airport code in the collapsed
+field. The [metrics page](https://serpapi.com/google-flights-calendar-api/api-metrics)
+reports service success and latency. Neither metric establishes whether a
+specific date range was priced in our browser. Our attempt log records
+coverage, failure classification and transport separately.
+
+The MIT-licensed [fli source](https://github.com/punitarani/fli) currently
+uses per-date public-page results for date sweeps and internal HTTP session
+reuse. Its 93-date bound describes those sweeps, with no evidence of a
+compatible two-month picker workflow. History through `f43a92d` includes
+`5c092f1` changing public-page search, `74fa550` distinguishing sweep
+failures from empty results, and `916103c` naming blocked pages after
+[issue 270](https://github.com/punitarani/fli/issues/270) reported a 200
+response after an unsupported redirect. [Issue 234](https://github.com/punitarani/fli/issues/234)
+also documents ambiguous empty results. The analogous changes here classify
+unsupported navigation and visible challenges explicitly, preserve provider
+body errors alongside transport results, and reuse the Chromium process
+without retaining the previously guarded page. The implementation is
+original. Access instructions, normal Chromium behavior and challenge
+handling govern all browser requests.
+
+#### Bounded live pilot on 2026-12-06
+
+The initial December–January pilot sent one calendar request for Munich
+without usable observations. Closing Chromium's last tab then prevented
+the Queenstown attempt from starting. The tab handoff corrected that
+application fault. A subsequent April–May Munich request at 12 nights
+returned an in-band provider error over HTTP/3 200. Queenstown's
+April–May 12-night job already had 61/61 dates and required no request.
+
+For the February–March 2027 11-night pilot, runs 83 and 84 each stored 59
+precise network fares for January–February and gave jobs 64 (Munich) and
+65 (Queenstown) 28 of their 59 dates. With the missing-date anchor in place,
+run 85 stored 59 February–March fares for Munich. Run 86 stored 61
+March–April fares for Queenstown. Both jobs finished with 59/59 coverage.
+All four runs used the existing network buffer to read terminal frames
+after HTTP/3 cancellations. SQLite contains 238 new live, non-rounded
+prices from those runs. No fares triggered secondary comparisons in this
+pilot. A focused local regression exercised all four default comparison
+airports and provenance isolation.
+
+The scheduler returned to stopped after the pilot. The wider watchlist
+and other durations still need operational coverage validation. A provider
+window that extends beyond a watch's horizon is rejected and can leave
+missing dates near the horizon boundary.
