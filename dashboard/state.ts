@@ -1,9 +1,11 @@
 import type { DatabaseSync } from "node:sqlite";
 import { calendarWatchSchema, FlightStore, watchWorkload } from "../src/flights/index.js";
+import { watchPriority } from "../src/flights/watch/model.js";
 import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
+import { destinationPresets, destinationWatch, importCodes } from "./destinations.js";
 import { type AirportCost, airportCostSchema, day, type Notifications, notificationsSchema } from "./model.js";
-import { activity, watchPrices } from "./queries.js";
+import { activity, globalDeals, watchPrices } from "./queries.js";
 
 export class DashboardState {
   readonly store: FlightStore;
@@ -13,6 +15,7 @@ export class DashboardState {
     file: string,
     readonly demo: boolean,
     readonly clock: () => number = Date.now,
+    seedSamples = demo,
   ) {
     this.store = new FlightStore(file);
     this.#db = openReadWrite(file);
@@ -27,7 +30,8 @@ export class DashboardState {
         CREATE TABLE IF NOT EXISTS airfare_dashboard_notifications (id INTEGER PRIMARY KEY CHECK (id = 1), channel TEXT);
         CREATE TABLE IF NOT EXISTS airfare_dashboard_archived (watch_id TEXT PRIMARY KEY);
       `);
-      if (demo) {
+      this.store.watches.importMissing(destinationPresets);
+      if (seedSamples) {
         seedDemo(this.store, this.clock());
         for (const cost of demoCosts) this.saveCost(cost);
       }
@@ -94,6 +98,12 @@ export class DashboardState {
     return this.store.watches.save(calendarWatchSchema.parse(input));
   }
 
+  importWatches(input: unknown) {
+    const codes = importCodes(input);
+    const added = this.store.watches.importMissing(codes.map(destinationWatch));
+    return { added, skipped: codes.filter((code) => !added.some((watch) => watch.destination === code)) };
+  }
+
   archive(id: string, archived: boolean) {
     if (!this.store.watches.list().some((watch) => watch.id === id)) return false;
     if (archived) this.#db.prepare("INSERT OR IGNORE INTO airfare_dashboard_archived VALUES (?)").run(id);
@@ -108,7 +118,10 @@ export class DashboardState {
         .all()
         .map(({ id }) => id),
     );
-    return this.store.watches.list().map((watch) => ({ ...watch, archived: archived.has(watch.id) }));
+    return this.store.watches
+      .list()
+      .map((watch) => ({ ...watch, archived: archived.has(watch.id) }))
+      .sort((a, b) => watchPriority[a.priority] - watchPriority[b.priority]);
   }
 
   snapshot(id?: string, from?: string, selected?: { departureDate: string; returnDate: string }) {
@@ -117,8 +130,8 @@ export class DashboardState {
     const watches = this.watches();
     const watch =
       watches.find((row) => row.id === id) ??
-      watches.find((row) => row.id === "rome" && !row.archived) ??
-      watches.find((row) => !row.archived);
+      watches.find((row) => this.demo && row.id === "rome" && !row.archived && row.enabled) ??
+      watches.find((row) => !row.archived && row.enabled);
     const costs = this.costs();
     return {
       demo: this.demo,
@@ -129,7 +142,8 @@ export class DashboardState {
       watch: watch ?? null,
       costs,
       notifications: this.notifications(),
-      workload: watch && !watch.archived ? watchWorkload(watch, today) : null,
+      workload: watch && !watch.archived && watch.enabled ? watchWorkload(watch, today) : null,
+      nextSweepDate: watch ? this.store.watches.nextSweepDate(watch) : null,
       alerts: watches
         .flatMap((row) =>
           this.store.watches.alerts(row.id).map((alert) => ({
@@ -143,6 +157,7 @@ export class DashboardState {
       prices: watch
         ? watchPrices(this.#db, this.store, watch, from ?? watch.departureDate ?? today, costs, now, selected)
         : null,
+      globalDeals: globalDeals(this.#db, watches, today, now),
       ...activity(this.#db, this.store),
     };
   }

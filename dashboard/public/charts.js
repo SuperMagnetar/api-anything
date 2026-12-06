@@ -19,7 +19,7 @@ export const tag = (value) => `<span class="tag ${escape(value)}">${escape(value
 export function labels(row, kind) {
   return `<span class="badges">${tag(kind)}${row.status === "partial" ? tag("partial") : ""}${
     row.stale ? tag("stale") : ""
-  }${row.synthetic ? tag("synthetic") : ""}</span>`;
+  }${row.synthetic ? tag("synthetic") : row.source === "captured" || row.source === "unverified" ? tag(row.source) : ""}</span>`;
 }
 
 const heat = ["#2b6a52", "#285847", "#274f43", "#28474a", "#2c414f", "#364354"];
@@ -70,7 +70,7 @@ export function heatmap(state, navigation = false) {
           fare,
           "indicative",
           cell.status,
-          cell.synthetic ? "synthetic" : cell.provider,
+          cell.source ?? cell.provider,
           cell.stale ? "stale" : "",
         ]
           .filter(Boolean)
@@ -100,7 +100,7 @@ const palette = ["#76dcae", "#92b5f5", "#f1bf80", "#c9a4ec", "#ed9e9e", "#72d4d8
 function seriesFor(history) {
   const series = new Map();
   for (const point of history) {
-    const key = `${point.origin} ${point.kind} · ${point.synthetic ? "synthetic" : point.provider}${point.status === "partial" ? " · partial" : ""}`;
+    const key = `${point.origin} → ${point.destination} ${point.kind} · ${point.synthetic ? "synthetic" : point.source ? `${point.provider} (${point.source})` : point.provider}${point.status === "partial" ? " · partial" : ""}`;
     if (!series.has(key)) series.set(key, []);
     series.get(key).push(point);
   }

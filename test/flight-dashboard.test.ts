@@ -52,7 +52,7 @@ test("the dashboard estimates workloads, simulates the selected watch, and label
   assert.ok(initial.prices.history.some((point: { kind: string }) => point.kind === "verified"));
   assert.ok(initial.prices.history.some((point: { kind: string }) => point.kind === "indicative"));
 
-  const capture = await (await get("/api/state?watch=auckland&from=2027-10-01")).json();
+  const capture = await (await get("/api/state?watch=okc-akl&from=2027-10-01")).json();
   assert.ok(
     capture.prices.cells.some(
       (cell: { provider: string; synthetic: boolean }) => cell.provider === "captured-calendar" && !cell.synthetic,
@@ -89,14 +89,14 @@ test("database mode persists settings, rejects cross-origin writes, and cannot s
   };
   assert.equal((await post("/api/watch", watch, { origin: "https://outside.invalid" })).status, 403);
   assert.equal((await get()).status, 200);
-  assert.equal((await (await get()).json()).watches.length, 0);
+  assert.equal((await (await get()).json()).watches.length, 14);
   const saved = await (await post("/api/watch", watch)).json();
   assert.equal(saved.discoveryAirport, "OKC");
   assert.deepEqual(saved.secondaryAirports, ["SWO", "TUL", "ICT", "DFW"]);
   assert.deepEqual([saved.minNights, saved.maxNights, saved.bookingHorizonDays], [10, 14, 300]);
   assert.equal((await post("/api/simulate", { watchId: "japan", maxJobs: 1 })).status, 403);
   assert.equal((await post("/api/archive", { watchId: "japan", archived: true })).status, 200);
-  assert.equal((await (await get()).json()).watch, null);
+  assert.ok((await (await get()).json()).watches.find((entry: { id: string }) => entry.id === "japan").archived);
   assert.equal((await post("/api/archive", { watchId: "japan", archived: false })).status, 200);
   assert.equal(
     (
@@ -128,7 +128,7 @@ test("database mode persists settings, rejects cross-origin writes, and cannot s
   );
   const reopened = new DashboardState(file, false, state.clock);
   try {
-    const snapshot = reopened.snapshot();
+    const snapshot = reopened.snapshot("japan");
     assert.equal(snapshot.watch?.id, "japan");
     assert.equal(snapshot.notifications.channel, "off");
     assert.equal(snapshot.costs[0]?.parkingPerDayMinor, 900);
@@ -161,13 +161,28 @@ test("Chromium renders the dashboard and saves a watch at desktop and mobile wid
     await page.getByRole("link", { name: "Watchlist" }).click();
     await page.getByRole("button", { name: "Add watch" }).click();
     await page.getByLabel("Destination", { exact: true }).fill("HND");
+    const discoveryRule = page.getByRole("group", { name: "Calendar discovery" }).getByLabel("Match rule");
+    assert.equal(await discoveryRule.inputValue(), "or");
+    await discoveryRule.selectOption("and");
     await page.getByRole("button", { name: "Estimate workload" }).click();
     await page
       .locator("#estimate-result")
       .getByText(/calendar searches/)
       .waitFor();
     await page.getByRole("button", { name: "Save watch", exact: true }).click();
-    await page.getByRole("heading", { name: "Tokyo" }).waitFor();
+    await page.locator('[data-watch="okc-hnd"]').waitFor();
+    await page.locator('[data-edit="okc-hnd"]').click();
+    assert.equal(await discoveryRule.inputValue(), "and");
+    await page.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "Bulk import" }).click();
+    await page.getByRole("textbox", { name: "Airport codes", exact: true }).fill("sfo, SFO");
+    await page.getByRole("button", { name: "Import watches" }).click();
+    const imported = page
+      .locator(".watch-card")
+      .filter({ has: page.getByRole("heading", { name: "SFO", exact: true }) });
+    await imported.getByRole("button", { name: "Disable" }).click();
+    await imported.getByRole("button", { name: "Enable" }).waitFor();
+    assert.equal(await imported.count(), 1);
     await page.setViewportSize({ width: 390, height: 844 });
     for (const [link, heading] of [
       ["Overview", "Flight overview"],
@@ -185,4 +200,168 @@ test("Chromium renders the dashboard and saves a watch at desktop and mobile wid
   } finally {
     await browser.close();
   }
+});
+
+test("destination presets and bulk imports preserve user watches and never enqueue searches", async (t) => {
+  const { get, post, state, file } = await fixture(t, false);
+  const initial = await (await get()).json();
+  const preset = (destination: string) =>
+    initial.watches.find((row: { destination: string }) => row.destination === destination);
+  const targets = {
+    ZQN: 1000,
+    KEF: 500,
+    NRT: 750,
+    KIX: 750,
+    ICN: 750,
+    AMS: 600,
+    OSL: 600,
+    HEL: 650,
+    OTP: 650,
+    MUC: 650,
+    CPH: 600,
+    VIE: 650,
+    DUB: 550,
+    AKL: 850,
+  };
+  for (const [code, target] of Object.entries(targets)) {
+    const row = preset(code);
+    assert.equal(row.priority, code === "AKL" ? "low" : ["ZQN", "MUC"].includes(code) ? "high" : "normal", code);
+    assert.deepEqual(
+      [row.adults, row.cabin, row.minNights, row.maxNights, row.bookingHorizonDays],
+      [1, "economy", 10, 14, 300],
+      code,
+    );
+    assert.equal(row.discoveryAirport, "OKC", code);
+    assert.deepEqual(row.secondaryAirports, ["SWO", "TUL", "ICT", "DFW"], code);
+    assert.deepEqual(
+      row.discoveryThresholds,
+      { match: "or", absoluteMaxMinor: target * 100, historicalDropPercent: 30 },
+      code,
+    );
+    assert.deepEqual(row.alertThresholds, row.discoveryThresholds, code);
+  }
+  assert.equal(initial.watches.length, 14);
+  assert.equal(preset("ZQN").discoveryThresholds.absoluteMaxMinor, 100_000);
+  assert.equal(preset("ZQN").thresholdBasis, "person");
+  assert.equal(preset("ZQN").discoveryThresholds.historicalDropPercent, 30);
+  assert.equal(preset("AKL").priority, "low");
+  assert.deepEqual(preset("NRT").alternativeDestinations, ["HND"]);
+  assert.deepEqual(preset("MUC").alternativeDestinations, ["FRA"]);
+  assert.equal(preset("CHC"), undefined);
+  assert.equal(preset("GMP"), undefined);
+  await post("/api/watch", {
+    ...preset("KEF"),
+    adults: 2,
+    refreshDays: 4,
+    discoveryThresholds: { absoluteMaxMinor: 45_000 },
+  });
+  await post("/api/watch/enabled", { watchId: "okc-kef", enabled: false });
+  const imported = await (await post("/api/watch/import", { codes: " kef, sfo SFO\nYYZ " })).json();
+  assert.deepEqual(
+    imported.added.map((row: { destination: string }) => row.destination),
+    ["SFO", "YYZ"],
+  );
+  assert.deepEqual(imported.skipped, ["KEF"]);
+  assert.equal((await post("/api/watch/import", { codes: "LAX invalid" })).status, 400);
+  assert.equal(
+    state.store.watches.list().some((watch) => watch.destination === "LAX"),
+    false,
+  );
+  const reopened = new DashboardState(file, false, state.clock);
+  try {
+    const result = reopened.snapshot("okc-kef");
+    assert.equal(result.watch?.adults, 2);
+    assert.equal(result.watch?.refreshDays, 4);
+    assert.equal(result.watch?.discoveryThresholds.absoluteMaxMinor, 45_000);
+    assert.equal(result.watch?.enabled, false);
+    assert.equal(result.pending, 0);
+    assert.deepEqual(result.recent, []);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("overview finds deals beyond the selected calendar and queue reports fixed and flexible trips", async (t) => {
+  const { get, state } = await fixture(t, false);
+  const base = {
+    origin: "OKC",
+    adults: 1,
+    currency: "USD",
+    cabin: "economy",
+    mode: "fixed-duration",
+    nights: 10,
+    departure: { from: "2027-02-01", through: "2027-02-01" },
+  } as const;
+  for (const [destination, fare] of [
+    ["KEF", 45_000],
+    ["ZQN", 95_000],
+    ["MUC", 75_000],
+  ] as const) {
+    const request = { ...base, destination };
+    for (const source of ["captured", "live"] as const) {
+      state.store.calendar.record(
+        "same-provider",
+        request,
+        {
+          status: "complete",
+          quotes: [
+            {
+              departureDate: "2027-02-01",
+              returnDate: "2027-02-11",
+              indicativeFareMinor: source === "captured" ? 250_000 : fare,
+            },
+          ],
+        },
+        { source, checkedAtMs: state.clock(), elapsedMs: 0 },
+      );
+    }
+  }
+  state.store.watches.enqueue("2026-12-05", "okc-zqn");
+  const kef = state.store.watches.list().find((watch) => watch.destination === "KEF")!;
+  state.store.watches.save({ ...kef, departureDate: "2027-02-01", adults: 2, priority: "low" });
+  state.store.watches.enqueue("2026-12-05", "okc-kef");
+  state.store.watches.setEnabled("okc-kef", false);
+  const first = await (await get("/api/state?watch=okc-muc")).json();
+  assert.deepEqual(
+    first.globalDeals.map((deal: { destination: string }) => deal.destination),
+    ["ZQN"],
+  );
+  assert.equal(first.globalDeals[0].source, "live");
+  assert.equal(first.globalDeals[0].prior, null);
+  const fixed = first.jobs.find((job: { watchId: string }) => job.watchId === "okc-zqn");
+  assert.deepEqual(
+    [
+      fixed.departureFrom,
+      fixed.departureThrough,
+      fixed.returnFrom,
+      fixed.returnThrough,
+      fixed.minNights,
+      fixed.maxNights,
+      fixed.adults,
+      fixed.priority,
+      fixed.status,
+    ],
+    ["2026-12-05", "2027-02-03", "2026-12-15", "2027-02-13", 10, 10, 1, "high", "queued"],
+  );
+  const flexible = first.jobs.find((job: { watchId: string }) => job.watchId === "okc-kef");
+  assert.deepEqual(
+    [
+      flexible.departureFrom,
+      flexible.departureThrough,
+      flexible.returnFrom,
+      flexible.returnThrough,
+      flexible.minNights,
+      flexible.maxNights,
+      flexible.adults,
+      flexible.priority,
+      flexible.status,
+    ],
+    ["2027-02-01", "2027-02-01", "2027-02-11", "2027-02-15", 10, 14, 2, "low", "paused"],
+  );
+  state.store.watches.save(kef);
+  const second = await (await get()).json();
+  assert.deepEqual(
+    second.globalDeals.map((deal: { destination: string }) => deal.destination),
+    ["ZQN", "KEF"],
+  );
 });

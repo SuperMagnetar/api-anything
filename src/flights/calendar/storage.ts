@@ -5,7 +5,10 @@ import {
   type CalendarQuote,
   type CalendarRequest,
   type CalendarResponse,
+  type CalendarSource,
   calendarRequestSchema,
+  calendarSource,
+  calendarSourceSchema,
   normalizeCalendarResponse,
 } from "./model.js";
 
@@ -24,6 +27,7 @@ export interface CalendarPriceObservation extends CalendarQuote {
   runId: number;
   checkedAtMs: number;
   status: "complete" | "partial";
+  source: CalendarSource;
 }
 
 export class CalendarHistory {
@@ -38,7 +42,8 @@ export class CalendarHistory {
         elapsed_ms INTEGER NOT NULL,
         status TEXT NOT NULL,
         reason TEXT,
-        retry_after_ms INTEGER
+        retry_after_ms INTEGER,
+        source TEXT NOT NULL DEFAULT 'unverified'
       );
       CREATE INDEX IF NOT EXISTS calendar_runs_provider
         ON calendar_runs(provider, checked_at_ms DESC);
@@ -52,6 +57,20 @@ export class CalendarHistory {
         PRIMARY KEY (run_id, departure_date, return_date)
       );
     `);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('calendar_runs') WHERE name = 'source'").get()) {
+        db.exec(`
+          ALTER TABLE calendar_runs ADD COLUMN source TEXT NOT NULL DEFAULT 'unverified';
+          UPDATE calendar_runs SET source = 'synthetic' WHERE provider GLOB 'synthetic*';
+          UPDATE calendar_runs SET source = 'captured' WHERE provider GLOB 'captured*';
+        `);
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   historyBoundary(): number {
@@ -67,10 +86,12 @@ export class CalendarHistory {
       checkedAtMs,
       elapsedMs,
       defaultCooldownMs = DEFAULT_FLIGHT_COOLDOWN_MS,
+      source,
     }: {
       checkedAtMs: number;
       elapsedMs: number;
       defaultCooldownMs?: number;
+      source?: CalendarSource;
     },
   ): CalendarObservation {
     const request = calendarRequestSchema.parse(input);
@@ -81,8 +102,8 @@ export class CalendarHistory {
     try {
       const run = db
         .prepare(`
-        INSERT INTO calendar_runs(provider, market, request_json, checked_at_ms, elapsed_ms, status, reason, retry_after_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO calendar_runs(provider, market, request_json, checked_at_ms, elapsed_ms, status, reason, retry_after_ms, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
         .run(
           id,
@@ -93,6 +114,7 @@ export class CalendarHistory {
           response.status,
           "reason" in response ? response.reason : null,
           response.status === "rate-limited" ? (response.retryAfterMs ?? null) : null,
+          calendarSource(id, source),
         );
       const runId = Number(run.lastInsertRowid);
       if ("quotes" in response) {
@@ -118,20 +140,22 @@ export class CalendarHistory {
       limit = 100,
       completeOnly = false,
       beforeRunId = Number.MAX_SAFE_INTEGER,
+      source,
     }: {
       limit?: number;
       completeOnly?: boolean;
       beforeRunId?: number;
+      source?: CalendarSource;
     } = {},
   ): CalendarPriceObservation[] {
     const request = calendarRequestSchema.parse(input);
     return this.db
       .prepare(`
-      SELECT run_id AS runId, checked_at_ms AS checkedAtMs, status, departure_date AS departureDate,
+      SELECT run_id AS runId, checked_at_ms AS checkedAtMs, status, source, departure_date AS departureDate,
         return_date AS returnDate, indicative_fare_minor AS indicativeFareMinor
       FROM calendar_runs JOIN calendar_prices ON run_id = calendar_runs.id
       WHERE provider = ? AND market = ? AND departure_date = ? AND return_date = ? AND run_id < ?
-        AND (? = 0 OR status = 'complete')
+        AND (? = 0 OR status = 'complete') AND (? IS NULL OR source = ?)
       ORDER BY checked_at_ms DESC, run_id DESC LIMIT ?
     `)
       .all(
@@ -141,6 +165,8 @@ export class CalendarHistory {
         dates.returnDate,
         wholeAmount.parse(beforeRunId),
         Number(completeOnly),
+        source ? calendarSourceSchema.parse(source) : null,
+        source ?? null,
         wholeAmount.parse(limit),
       ) as unknown as CalendarPriceObservation[];
   }

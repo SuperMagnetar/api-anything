@@ -274,7 +274,7 @@ const plan: CalendarDealPlan = {
   rules: [
     {
       route: { origin: "ICT", destination: "FCO" },
-      thresholds: { absoluteMaxMinor: 80_000, historicalDropMinor: 10_000, historicalDropPercent: 10 },
+      thresholds: { match: "and", absoluteMaxMinor: 80_000, historicalDropMinor: 10_000, historicalDropPercent: 10 },
       comparisons: [
         { origin: "ICT", destination: "FCO" },
         { origin: "DFW", destination: "FCO" },
@@ -493,4 +493,60 @@ test("calendar history reopens and its rate limit blocks flight and calendar pla
   } finally {
     reopened.close();
   }
+});
+
+test("default OR can qualify without history or above target and rejects captured or synthetic baselines for a live adapter", async (t) => {
+  const store = new FlightStore(":memory:");
+  t.after(() => store.close());
+  const request = [...planCalendarSearches(plan)][0]!;
+  const providerId = "calendar-stub";
+  const qualifiesOnTarget = quote("2027-04-02", "2027-04-12", 70_000);
+  const discountOnly = quote("2027-04-03", "2027-04-13", 85_000);
+  const crossSource = quote("2027-04-04", "2027-04-14", 85_000);
+  const repriced = (row: typeof discountOnly, price: number) => ({ ...row, indicativeFareMinor: price });
+  for (const source of ["captured", "synthetic", "unverified"] as const) {
+    store.calendar.record(
+      providerId,
+      request,
+      {
+        status: "complete",
+        quotes: [repriced(discountOnly, 300_000), repriced(crossSource, 300_000)],
+      },
+      { source, checkedAtMs: 100, elapsedMs: 0 },
+    );
+  }
+  store.calendar.record(
+    providerId,
+    request,
+    {
+      status: "complete",
+      quotes: [repriced(discountOnly, 130_000)],
+    },
+    { source: "live", checkedAtMs: 1, elapsedMs: 0 },
+  );
+  const result = await discoverCalendarDeals(
+    store,
+    {
+      id: providerId,
+      source: "live",
+      searchCalendar: async () => ({ status: "complete", quotes: [qualifiesOnTarget, discountOnly, crossSource] }),
+    },
+    {
+      ...plan,
+      rules: [
+        {
+          ...plan.rules[0]!,
+          thresholds: { absoluteMaxMinor: 80_000, historicalDropPercent: 30 },
+        },
+      ],
+    },
+  );
+  assert.deepEqual(
+    result.deals.map((deal) => deal.quote),
+    [qualifiesOnTarget, discountOnly],
+  );
+  assert.equal(result.deals[0]?.previous, undefined);
+  assert.equal(result.deals[1]?.previous?.source, "live");
+  assert.equal(result.deals[1]?.previous?.indicativeFareMinor, 130_000);
+  assert.equal(result.comparisonQueue.length, 1);
 });

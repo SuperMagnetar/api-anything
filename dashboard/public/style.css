@@ -43,7 +43,8 @@ body {
 }
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
 }
 a {
@@ -203,7 +204,8 @@ main {
 button,
 .button,
 select,
-input {
+input,
+textarea {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--sidebar);
@@ -649,4 +651,10 @@ dialog::backdrop {
   .shell {
     padding-top: 13px;
   }
+}
+
+.deals-list {
+  max-height: 32rem;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }

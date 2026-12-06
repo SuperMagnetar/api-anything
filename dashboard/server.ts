@@ -14,6 +14,7 @@ const staticFiles = new Map([
   ["/forms.js", ["forms.js", "text/javascript; charset=utf-8"]],
 ]);
 const sweepSchema = z.object({ watchId: watchIdSchema, maxJobs: z.number().int().min(1).max(32) });
+const enabledSchema = z.object({ watchId: watchIdSchema, enabled: z.boolean() });
 const archiveSchema = z.object({ watchId: watchIdSchema, archived: z.boolean() });
 const selectionSchema = z
   .object({ departureDate: dateSchema, returnDate: dateSchema })
@@ -110,6 +111,15 @@ export function dashboardServer(state: DashboardState) {
             json(response, watchWorkload(watch, day(state.clock())));
             return;
           }
+          case "/api/watch/import":
+            json(response, state.importWatches(await body(request)));
+            return;
+          case "/api/watch/enabled": {
+            const { watchId, enabled } = enabledSchema.parse(await body(request));
+            if (!state.store.watches.setEnabled(watchId, enabled)) throw new RequestError(404, "Watch not found.");
+            json(response, { enabled });
+            return;
+          }
           case "/api/archive": {
             const { watchId, archived } = archiveSchema.parse(await body(request));
             if (!state.archive(watchId, archived)) throw new RequestError(404, "Watch not found.");
@@ -125,7 +135,7 @@ export function dashboardServer(state: DashboardState) {
           case "/api/simulate": {
             if (!state.demo) throw new RequestError(403, "Simulation is available in demo mode.");
             const { watchId, maxJobs } = sweepSchema.parse(await body(request));
-            const watch = state.watches().find((row) => row.id === watchId && !row.archived);
+            const watch = state.watches().find((row) => row.id === watchId && !row.archived && row.enabled);
             if (!watch) throw new RequestError(404, "Active watch not found.");
             if (running) throw new RequestError(409, "A demo sweep is already running.");
             running = true;

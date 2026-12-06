@@ -6,7 +6,7 @@ import { observeFlightSearch } from "../monitor.js";
 import { syntheticFlightProvider } from "../providers.js";
 import type { FlightStore } from "../storage.js";
 import { meetsFareThreshold } from "../thresholds.js";
-import { watchPlan } from "./model.js";
+import { watchPlan, watchThresholds } from "./model.js";
 
 export const DRY_RUN_PROVIDER = "synthetic-watch";
 const failed = (status: string) => !["success", "complete", "partial", "empty"].includes(status);
@@ -104,7 +104,7 @@ export async function runCalendarDryRun(
         if (response.status === "success") {
           let price = Infinity;
           for (const option of response.options) price = Math.min(price, option.groupFareMinor);
-          if (meetsFareThreshold(price, previous, job.watch.alertThresholds))
+          if (meetsFareThreshold(price, previous, watchThresholds(job.watch, job.watch.alertThresholds)))
             alert = { groupFareMinor: price, atMs: observation.checkedAtMs };
         }
         store.watches.finish(job, response.status, { failed: failed(response.status), alert });

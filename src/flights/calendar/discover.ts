@@ -16,6 +16,7 @@ import {
   type CalendarRequest,
   type CalendarResponse,
   calendarRequestSchema,
+  calendarSource,
   dateRangeSchema,
   epochDay,
   isoDate,
@@ -145,6 +146,7 @@ export async function discoverCalendarDeals(
   historyBeforeRunId?: number,
 ): Promise<CalendarDealRun> {
   const plan = normalize(input);
+  const source = calendarSource(provider.id, provider.source);
   const result: CalendarDealRun = { attempts: [], deals: [], comparisonQueue: [], stopped: "completed" };
   if (signal?.aborted) return { ...result, stopped: "cancelled" };
   const release = await store.claimProvider(provider.id);
@@ -172,6 +174,7 @@ export async function discoverCalendarDeals(
         checkedAtMs: Date.now(),
         elapsedMs: Math.round(performance.now() - started),
         defaultCooldownMs: plan.defaultCooldownMs,
+        source,
       });
       result.attempts.push({ request, observation });
       if (response.status === "rate-limited")
@@ -187,11 +190,15 @@ export async function discoverCalendarDeals(
       if (response.status === "unavailable") return { ...result, stopped: "unavailable" };
       if (response.status !== "complete") continue;
       for (const quote of response.quotes) {
-        const previous = store.calendar.history(provider.id, request, quote, {
-          completeOnly: true,
-          beforeRunId: Math.min(observation.id, historyBeforeRunId ?? observation.id),
-          limit: 1,
-        })[0];
+        const previous =
+          source === "unverified"
+            ? undefined
+            : store.calendar.history(provider.id, request, quote, {
+                completeOnly: true,
+                source,
+                beforeRunId: Math.min(observation.id, historyBeforeRunId ?? observation.id),
+                limit: 1,
+              })[0];
         if (!meetsFareThreshold(quote.indicativeFareMinor, previous?.indicativeFareMinor, rule.thresholds)) continue;
         result.deals.push({ request, quote, ...(previous ? { previous } : {}) });
         for (const route of rule.comparisons) {

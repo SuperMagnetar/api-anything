@@ -26,16 +26,31 @@ npm run dashboard -- --db /private/path/flights.sqlite
 
 Add `--port 8790` to either command to select another port. Database mode displays recorded
 observations, queue state and alerts, and saves watchlists, costs and notification preferences.
-Only demo mode runs the synthetic queue. Neither mode calls Google, runs a periodic worker, or
+Only demo mode runs the synthetic queue. Use `--demo --db PATH` to resume an existing demo database without reseeding its sample searches. Neither mode calls Google, runs a periodic worker, or
 uses the API Anything REST service or its bearer token.
 
 ## Workflow
 
-- Add a destination under **Watchlist**. The defaults are OKC for discovery, SWO/TUL/ICT/DFW for
-  comparisons, 10–14 nights, and a rolling 300-day horizon. Set a fixed departure to watch
-  flexible returns. Discovery and verification have separate group-fare thresholds. All
-  configured thresholds must pass. A historical discount threshold needs a matching historical
-  observation for the same trip and provider.
+- Fare Atlas adds the preset destinations on first open and preserves any watch already
+  stored for a destination. **Bulk import** accepts comma-, space-, or newline-separated
+  airport codes, validates the full list first, and skips duplicates. Importing never enqueues
+  or runs a search.
+- Seeded watches use OKC discovery, SWO/TUL/ICT/DFW comparisons, one adult in economy,
+  10–14 nights, and a rolling 300-day horizon. The editable USD targets are per person.
+  The party size scales dollar thresholds and leaves percentage discounts unchanged.
+  The default OR rule accepts either the target fare or the 30% historical discount.
+  Select AND to require both when configured. An absolute target works without history in OR mode.
+  Historical discounts compare the same route, date pair, party and provider.
+- Priority determines the order of pending work when an explicit sweep includes multiple
+  watches. The refresh interval is measured in days from the last queued discovery sweep.
+  New watches default to a daily interval. Auckland starts at low priority with a three-day
+  interval. Disabling a watch pauses queued jobs and prevents new sweeps. Re-enabling
+  makes paused jobs eligible again. The dashboard starts no timer.
+- Exceptional quotes can queue the secondary departure airports for the primary
+  destination, plus primary and secondary departures to each configured alternate.
+  The existing per-sweep comparison cap applies to all routes. Tokyo Narita has Haneda
+  as an alternate and Munich has Frankfurt. Christchurch and Gimpo are absent from
+  the preset list.
 - Use **Estimate workload** on a draft or open **Search queue** for a saved watch. The estimate
   counts available calendar windows, budgeted windows, date pairs and the maximum number of
   secondary searches. Archiving hides a watch from selection and prevents new dashboard demo

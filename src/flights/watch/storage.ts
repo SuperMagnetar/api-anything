@@ -1,7 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type CalendarRequest, calendarRequestSchema } from "../calendar/model.js";
+import { z } from "zod";
+import { type CalendarRequest, calendarRequestSchema, epochDay, isoDate } from "../calendar/model.js";
 import { type FlightSearchRequest, flightRequestSchema, providerIdSchema, wholeAmount } from "../model.js";
-import { type CalendarWatch, type CalendarWatchInput, calendarWatchSchema, watchWorkload } from "./model.js";
+import {
+  type CalendarWatch,
+  type CalendarWatchInput,
+  calendarWatchSchema,
+  watchPriority,
+  watchWorkload,
+} from "./model.js";
 
 type Work = { kind: "discovery"; request: CalendarRequest } | { kind: "verification"; request: FlightSearchRequest };
 export type WatchJob = Work & {
@@ -78,6 +85,40 @@ export class CalendarWatchStore {
     return watch;
   }
 
+  importMissing(inputs: CalendarWatchInput[]) {
+    const candidates = inputs.map((input) => calendarWatchSchema.parse(input));
+    return this.#transaction(() => {
+      const existing = this.list();
+      const destinations = new Set(existing.map((watch) => watch.destination));
+      const ids = new Set(existing.map((watch) => watch.id));
+      const added = [];
+      for (const watch of candidates) {
+        if (destinations.has(watch.destination)) continue;
+        let id = watch.id;
+        for (let suffix = 2; ids.has(id); suffix++) id = `${watch.id.slice(0, 56)}-${suffix}`;
+        added.push(this.save({ ...watch, id }));
+        ids.add(id);
+        destinations.add(watch.destination);
+      }
+      return added;
+    });
+  }
+
+  setEnabled(id: string, enabled: boolean): boolean {
+    return Boolean(
+      this.db
+        .prepare("UPDATE calendar_watches SET settings = json_set(settings, '$.enabled', json(?)) WHERE id = ?")
+        .run(JSON.stringify(enabled), providerIdSchema.parse(id)).changes,
+    );
+  }
+
+  nextSweepDate(watch: CalendarWatch): string | null {
+    const row = this.db
+      .prepare("SELECT MAX(sweep) AS last FROM calendar_watch_jobs WHERE watch_id = ? AND kind = 'discovery'")
+      .get(watch.id) as { last: string | null };
+    return row.last ? isoDate(Math.min(epochDay("9999-12-31"), epochDay(row.last) + watch.refreshDays)) : null;
+  }
+
   list(): CalendarWatch[] {
     return (this.db.prepare("SELECT settings FROM calendar_watches ORDER BY id").all() as { settings: string }[]).map(
       (row) => calendarWatchSchema.parse(JSON.parse(row.settings)),
@@ -96,18 +137,15 @@ export class CalendarWatchStore {
 
   enqueue(asOfDate: string, watchId?: string): number {
     const target = providerIdSchema.optional().parse(watchId);
+    const sweep = z.iso.date().parse(asOfDate);
     return this.#transaction(() => {
       let added = 0;
-      for (const watch of this.list()) {
-        if (target && watch.id !== target) continue;
-        const { requests } = watchWorkload(watch, asOfDate);
-        if (
-          this.db
-            .prepare("SELECT 1 FROM calendar_watch_jobs WHERE watch_id = ? AND sweep = ? LIMIT 1")
-            .get(watch.id, asOfDate)
-        )
-          continue;
-        for (const request of requests) added += this.#insert(watch, asOfDate, { kind: "discovery", request });
+      for (const watch of this.list().sort((a, b) => watchPriority[a.priority] - watchPriority[b.priority])) {
+        if (!watch.enabled || (target && watch.id !== target)) continue;
+        const next = this.nextSweepDate(watch);
+        if (next && sweep < next) continue;
+        for (const request of watchWorkload(watch, sweep).requests)
+          added += this.#insert(watch, sweep, { kind: "discovery", request });
       }
       return added;
     });
@@ -122,8 +160,12 @@ export class CalendarWatchStore {
     const row = this.db
       .prepare(`
       UPDATE calendar_watch_jobs SET status = 'running'
-      WHERE id = (SELECT id FROM calendar_watch_jobs
-        WHERE status = 'queued' AND (? IS NULL OR watch_id = ?) ORDER BY id LIMIT 1)
+      WHERE id = (SELECT calendar_watch_jobs.id FROM calendar_watch_jobs
+        JOIN calendar_watches ON calendar_watches.id = watch_id
+        WHERE status = 'queued' AND (? IS NULL OR watch_id = ?)
+          AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1
+        ORDER BY CASE json_extract(settings, '$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END,
+          calendar_watch_jobs.id LIMIT 1)
       RETURNING *
     `)
       .get(target, target) as unknown as JobRow | undefined;
@@ -151,7 +193,7 @@ export class CalendarWatchStore {
     return (
       this.db
         .prepare(
-          "SELECT COUNT(*) AS count FROM calendar_watch_jobs WHERE status = 'queued' AND (? IS NULL OR watch_id = ?)",
+          "SELECT COUNT(*) AS count FROM calendar_watch_jobs JOIN calendar_watches ON calendar_watches.id = watch_id WHERE status = 'queued' AND (? IS NULL OR watch_id = ?) AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1",
         )
         .get(target, target) as { count: number }
     ).count;

@@ -5,12 +5,20 @@ import { flightRequestSchema, providerIdSchema, wholeAmount } from "../model.js"
 import { fareThresholdSchema } from "../thresholds.js";
 
 const { origin: airport, adults, cabin, currency } = flightRequestSchema.shape;
+const airports = z.array(airport).transform((codes) => [...new Set(codes)]);
+
 export const calendarWatchSchema = z
   .object({
     id: providerIdSchema,
     destination: airport,
+    destinationName: z.string().trim().min(1).max(80).optional(),
+    alternativeDestinations: airports.default([]),
+    enabled: z.boolean().default(true),
+    priority: z.enum(["high", "normal", "low"]).default("normal"),
+    refreshDays: z.number().int().min(1).max(365).default(1),
+    thresholdBasis: z.enum(["group", "person"]).default("group"),
     discoveryAirport: airport.default("OKC"),
-    secondaryAirports: z.array(airport).default(["SWO", "TUL", "ICT", "DFW"]),
+    secondaryAirports: airports.default(["SWO", "TUL", "ICT", "DFW"]),
     adults: adults.default(1),
     cabin: cabin.default("economy"),
     currency: currency.default("USD"),
@@ -32,6 +40,28 @@ export const calendarWatchSchema = z
 export type CalendarWatch = z.output<typeof calendarWatchSchema>;
 export type CalendarWatchInput = z.input<typeof calendarWatchSchema>;
 
+export const watchPriority = { high: 0, normal: 1, low: 2 } as const;
+
+export function watchThresholds(watch: CalendarWatch, thresholds: CalendarWatch["discoveryThresholds"]) {
+  if (watch.thresholdBasis === "group") return thresholds;
+  return {
+    ...thresholds,
+    absoluteMaxMinor:
+      thresholds.absoluteMaxMinor === undefined ? undefined : thresholds.absoluteMaxMinor * watch.adults,
+    historicalDropMinor:
+      thresholds.historicalDropMinor === undefined ? undefined : thresholds.historicalDropMinor * watch.adults,
+  };
+}
+
+export function watchComparisonRoutes(watch: CalendarWatch) {
+  const alternatives = watch.alternativeDestinations.filter((destination) => destination !== watch.destination);
+  return [...new Set([watch.discoveryAirport, ...watch.secondaryAirports])].flatMap((origin) =>
+    (origin === watch.discoveryAirport ? alternatives : [watch.destination, ...alternatives])
+      .filter((destination) => origin !== destination)
+      .map((destination) => ({ origin, destination })),
+  );
+}
+
 export function watchPlan(watch: CalendarWatch, asOfDate: string): CalendarDealPlan {
   const start = z.iso.date().parse(asOfDate);
   const end = isoDate(Math.min(epochDay("9999-12-31"), epochDay(start) + watch.bookingHorizonDays));
@@ -39,10 +69,8 @@ export function watchPlan(watch: CalendarWatch, asOfDate: string): CalendarDealP
     rules: [
       {
         route: { origin: watch.discoveryAirport, destination: watch.destination },
-        thresholds: watch.discoveryThresholds,
-        comparisons: watch.secondaryAirports
-          .filter((airport) => airport !== watch.destination && airport !== watch.discoveryAirport)
-          .map((origin) => ({ origin, destination: watch.destination })),
+        thresholds: watchThresholds(watch, watch.discoveryThresholds),
+        comparisons: watchComparisonRoutes(watch),
       },
     ],
     asOfDate: start,
@@ -69,19 +97,16 @@ export function watchWorkload(input: CalendarWatchInput, asOfDate: string) {
   const requests: CalendarRequest[] = [];
   for (const request of planCalendarSearches(watchPlan(watch, asOfDate))) {
     windows++;
-    if (requests.length >= watch.maxCalendarSearches) continue;
+    if (!watch.enabled || requests.length >= watch.maxCalendarSearches) continue;
     requests.push(request);
     const range = request.mode === "fixed-duration" ? request.departure : request.returning;
     datePairs += epochDay(range.through) - epochDay(range.from) + 1;
   }
-  const secondaryAirports = new Set(
-    watch.secondaryAirports.filter((a) => a !== watch.destination && a !== watch.discoveryAirport),
-  );
   return {
     availableCalendarWindows: windows,
     calendarSearches: requests.length,
     datePairs,
-    maxSecondarySearches: Math.min(watch.maxComparisons, datePairs * secondaryAirports.size),
+    maxSecondarySearches: Math.min(watch.maxComparisons, datePairs * watchComparisonRoutes(watch).length),
     requests,
   };
 }

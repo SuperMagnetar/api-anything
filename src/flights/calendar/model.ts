@@ -53,8 +53,18 @@ export type CalendarRequest = z.infer<typeof calendarRequestSchema>;
 export type CalendarQuote = z.infer<typeof calendarQuoteSchema>;
 export type CalendarResponse = z.infer<typeof calendarResponseSchema>;
 
+export const calendarSourceSchema = z.enum(["live", "captured", "synthetic", "unverified"]);
+export type CalendarSource = z.infer<typeof calendarSourceSchema>;
+
+export function calendarSource(provider: string, source?: CalendarSource): CalendarSource {
+  if (provider.startsWith("synthetic")) return "synthetic";
+  if (provider.startsWith("captured")) return "captured";
+  return calendarSourceSchema.parse(source ?? "unverified");
+}
+
 export interface CalendarProvider {
   readonly id: string;
+  readonly source?: CalendarSource;
   searchCalendar(request: CalendarRequest, signal?: AbortSignal): Promise<CalendarResponse>;
 }
 
@@ -93,6 +103,7 @@ export function syntheticCalendarProvider(responses: readonly CalendarResponse[]
   let next = 0;
   return {
     id: "synthetic-calendar",
+    source: "synthetic",
     async searchCalendar(_request, signal) {
       if (signal?.aborted) return { status: "cancelled" };
       return structuredClone(fixtures[next++] ?? { status: "unavailable", reason: "operation-unavailable" });

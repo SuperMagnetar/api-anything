@@ -9,16 +9,16 @@ const { values } = parseArgs({
   options: { demo: { type: "boolean" }, db: { type: "string" }, port: { type: "string", default: "8788" } },
 });
 const port = Number(values.port);
-if (Boolean(values.demo) === Boolean(values.db) || !Number.isInteger(port) || port < 1 || port > 65_535) {
-  console.error("Usage: npm run dashboard -- (--demo | --db PATH) [--port 8788]");
+if ((!values.demo && !values.db) || !Number.isInteger(port) || port < 1 || port > 65_535) {
+  console.error("Usage: npm run dashboard -- --demo [--db PATH] | --db PATH [--port 8788]");
   process.exit(2);
 }
 
-const temporary = values.demo ? mkdtempSync(join(tmpdir(), "airfare-dashboard-")) : undefined;
+const temporary = values.demo && !values.db ? mkdtempSync(join(tmpdir(), "airfare-dashboard-")) : undefined;
 try {
   const file = temporary ? join(temporary, "demo.sqlite") : resolve(values.db!);
   if (!temporary && !statSync(file).isFile()) throw Error("Select an existing FlightStore SQLite file.");
-  const state = new DashboardState(file, Boolean(temporary));
+  const state = new DashboardState(file, Boolean(values.demo), Date.now, Boolean(temporary));
   const server = dashboardServer(state);
   const close = () =>
     server.close(() => {

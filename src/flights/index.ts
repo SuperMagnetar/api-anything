@@ -11,6 +11,7 @@ export {
   type CalendarQuote,
   type CalendarRequest,
   type CalendarResponse,
+  type CalendarSource,
   calendarRequestSchema,
   calendarResponseSchema,
   syntheticCalendarProvider,

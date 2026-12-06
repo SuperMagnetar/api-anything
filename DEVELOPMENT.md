@@ -392,8 +392,12 @@ History is keyed by provider, route, party, cabin, currency, and date pair. It i
 partial observations for inspection. Deal detection uses complete calendar responses and
 compares against the last complete price for the exact date pair. A route may set an
 absolute fare ceiling, a minimum historical drop in minor units or percent, or a
-combination. Every configured threshold must pass. Historical thresholds require a
-priced baseline, and stale or partial data does not queue comparisons.
+combination. The default OR rule accepts either the absolute target or the historical
+discount, so an absolute target works on the first observation. Set `match: "and"` to
+require both when both are configured. If a dollar and a percentage discount are set,
+both make up the historical condition. Historical thresholds require a preceding complete
+price for the same provider, source, market and date pair. Stale or partial data does
+not queue comparisons.
 
 Deal discovery returns a bounded, deduplicated `comparisonQueue` of exact-date flight
 requests on the secondary airports configured for each primary route. It never executes
@@ -469,7 +473,8 @@ dates, or mode from encoded captures. An example manifest entry is:
 Use an optional `rpcId` only when the operation carries an opaque RPC name. It is used for
 matching and omitted from the result. Optional `truncated` and `minorUnitsPerMajor` describe
 the local capture. The importer discards URLs, headers, cookies, request bodies, authentication
-data, and unrelated entries. Its result can be recorded explicitly with `FlightStore.calendar`.
+data, and unrelated entries. Record its normalized result with `FlightStore.calendar` and
+`source: "captured"` when keeping it in SQLite.
 
 ### Destination watchlists and synthetic scheduling
 
@@ -479,7 +484,8 @@ one adult. Set `adults`, `minNights`, `maxNights`, `bookingHorizonDays`, airport
 and both `discoveryThresholds` and `alertThresholds` per watch. Set `departureDate` to watch
 flexible returns for one departure. The sweep clips return windows to the watch’s night bounds
 and booking horizon and skips a departure that has already passed. Each threshold set accepts
-`absoluteMaxMinor`, `historicalDropMinor`, and `historicalDropPercent`.
+`absoluteMaxMinor`, `historicalDropMinor`, `historicalDropPercent`, and `match`
+(`or` by default or `and`). A watch can select separate rules for discovery and verified alerts.
 
 Call `watchWorkload(config, asOfDate)` before enqueueing or running anything. It estimates
 available calendar windows, budgeted calendar searches, covered date pairs, and the maximum
@@ -508,10 +514,47 @@ node --import tsx --test test/calendar-watch.test.ts test/calendar-flights.test.
 
 - Establish reliable live results before enabling scheduled monitoring and alerts.
 - Confirm return selection, full itineraries and per-segment flight numbers.
-- Add multi-city searches, flexible dates and multiple-airport comparisons.
-- Build a local dashboard and surface historical quotes and shared travel-cost comparisons.
+- Add multi-city searches.
 
 ## Local dashboard
 
 [Fare Atlas](dashboard/README.md) provides calendar and exact-date comparisons, watch
 management, airport costs, queue and alert views, and explicit synthetic sweeps.
+
+
+The overview shows the best current qualifying fare per enabled, unarchived watch across
+its rolling horizon and counts qualifying date pairs. The selected calendar remains a
+28-day view. Queue rows show departure and return windows, duration, party and cabin,
+priority, execution state, and outcome. The preset regression covers all 14 destinations,
+including high-priority Queenstown and Munich, low-priority Auckland, and the Haneda and
+Frankfurt alternates. Every preset uses one economy adult, a 10–14-night stay, a 300-day
+horizon, and the editable per-person USD target with a 30% historical discount.
+
+Calendar rows are explicitly tagged `live`, `synthetic`, `captured`, or `unverified`.
+The database upgrade recognizes the existing synthetic and captured provider namespaces.
+Other legacy observations remain unverified. Live discovery and dashboard deal detection
+compare live prices only to live prices from the same provider. Captured and simulated
+prices can still be displayed and have their own histories. Unverified rows can meet an
+absolute price target but cannot serve as a historical discount baseline.
+
+### Live manual calendar search status
+
+The round-trip calendar parser has offline validation against the sanitized pricing
+extracted from the supplied captures. Fare Atlas currently runs only synthetic sweeps.
+The existing `googleFlightsProvider()` connects to the installed read-only exact-date
+`google-flights-live/roundtrip-all` operation. It cannot search the calendar. The bundled
+`priceCalendar` operation is one-way and does not supply round-trip prices for these watches.
+
+A real manual round-trip calendar search needs a read-only calendar operation and a
+`CalendarProvider` adapter through the normal API Anything call path. The adapter must
+map the supported calendar request arguments, expose only normalized prices and classified
+failures, and tag successful live observations explicitly. Verify the supported party
+and currency semantics on an explicitly authorized, bounded manual request. Keep core
+site pacing, provider cooldowns, request deadlines and access classifications. Stop on
+a rate limit or access restriction. Automated live scheduling and UI execution remain disabled.
+
+Run the focused regressions with:
+
+```sh
+xvfb-run -a node --import tsx --test test/calendar-flights.test.ts test/calendar-watch.test.ts test/flight-dashboard.test.ts test/flights.test.ts test/flight-orchestration.test.ts
+```

@@ -64,14 +64,6 @@ export function seedDemo(store: FlightStore, now: number): void {
     maxCalendarSearches: 2,
     minIntervalMs: 0,
   });
-  store.watches.save({
-    id: "auckland",
-    destination: "AKL",
-    discoveryThresholds: { absoluteMaxMinor: 145_000 },
-    alertThresholds: { absoluteMaxMinor: 150_000 },
-    minIntervalMs: 0,
-  });
-
   const base = { origin: "OKC", destination: "FCO", currency: "USD", adults: 1, cabin: "economy" } as const;
   for (let nights = 10; nights <= 14; nights++) {
     const request = {

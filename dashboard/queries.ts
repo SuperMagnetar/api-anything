@@ -1,10 +1,18 @@
 import type { DatabaseSync } from "node:sqlite";
-import { type CalendarWatch, type FlightSearchRequest, type FlightStore, flightCosts } from "../src/flights/index.js";
+import {
+  type CalendarSource,
+  type CalendarWatch,
+  type FlightSearchRequest,
+  type FlightStore,
+  flightCosts,
+} from "../src/flights/index.js";
 import { meetsFareThreshold } from "../src/flights/thresholds.js";
+import { watchComparisonRoutes, watchThresholds } from "../src/flights/watch/model.js";
 import { type AirportCost, duration, isSynthetic, offset, staleAfterMs, windowDays } from "./model.js";
 
 interface PriceRow {
   provider: string;
+  source: CalendarSource;
   departureDate: string;
   returnDate: string;
   checkedAtMs: number;
@@ -54,51 +62,78 @@ export function activity(db: DatabaseSync, store: FlightStore) {
   }));
   const jobs = db
     .prepare(`
-    SELECT id, watch_id AS watchId, sweep, kind, status, outcome,
-      json_extract(request, '$.origin') AS origin, json_extract(request, '$.destination') AS destination,
-      COALESCE(json_extract(request, '$.departureDate'), json_extract(request, '$.departure.from'),
-        json_extract(request, '$.returning.from')) AS date
-    FROM calendar_watch_jobs
-    ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, id DESC LIMIT 40
+    WITH jobs AS (
+      SELECT calendar_watch_jobs.id, watch_id AS watchId, sweep, kind,
+        CASE WHEN status = 'queued' AND json_extract(settings, '$.enabled') = 0 THEN 'paused' ELSE status END AS status,
+        outcome, COALESCE(json_extract(settings, '$.priority'), 'normal') AS priority,
+        json_extract(request, '$.origin') AS origin, json_extract(request, '$.destination') AS destination,
+        json_extract(request, '$.adults') AS adults, json_extract(request, '$.cabin') AS cabin,
+        json_extract(request, '$.nights') AS nights,
+        COALESCE(json_extract(request, '$.departureDate'), json_extract(request, '$.departure.from')) AS departureFrom,
+        COALESCE(json_extract(request, '$.departureDate'), json_extract(request, '$.departure.through')) AS departureThrough,
+        COALESCE(json_extract(request, '$.returnDate'), json_extract(request, '$.returning.from'),
+          date(json_extract(request, '$.departure.from'), '+' || json_extract(request, '$.nights') || ' days')) AS returnFrom,
+        COALESCE(json_extract(request, '$.returnDate'), json_extract(request, '$.returning.through'),
+          date(json_extract(request, '$.departure.through'), '+' || json_extract(request, '$.nights') || ' days')) AS returnThrough
+      FROM calendar_watch_jobs JOIN calendar_watches ON calendar_watches.id = watch_id
+    )
+    SELECT *, COALESCE(nights, julianday(returnFrom) - julianday(departureFrom)) AS minNights,
+      COALESCE(nights, julianday(returnThrough) - julianday(departureThrough)) AS maxNights
+    FROM jobs
+    ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END,
+      CASE priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END,
+      CASE WHEN status IN ('running','queued','paused') THEN id ELSE -id END
+    LIMIT 40
   `)
     .all();
   const pending = (
-    db.prepare("SELECT COUNT(*) AS count FROM calendar_watch_jobs WHERE status IN ('queued','running')").get() as {
+    db
+      .prepare(`SELECT COUNT(*) AS count FROM calendar_watch_jobs
+      JOIN calendar_watches ON calendar_watches.id = watch_id
+      WHERE status = 'running' OR (status = 'queued' AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1)`)
+      .get() as {
       count: number;
     }
   ).count;
   return { recent, providers, jobs, pending };
 }
 
-function calendar(db: DatabaseSync, watch: CalendarWatch, from: string, now: number) {
+function calendar(
+  db: DatabaseSync,
+  watch: CalendarWatch,
+  from: string,
+  now: number,
+  through = offset(from, windowDays - 1),
+) {
   const market = JSON.stringify([watch.discoveryAirport, watch.destination, watch.adults, watch.currency, watch.cabin]);
   const rows = db
     .prepare(`
     WITH prices AS (
-      SELECT r.id, provider, departure_date AS departureDate, return_date AS returnDate,
+      SELECT r.id, provider, source, departure_date AS departureDate, return_date AS returnDate,
         checked_at_ms AS checkedAtMs, indicative_fare_minor AS fare, status, request_json,
         ROW_NUMBER() OVER (
-          PARTITION BY provider, departure_date, return_date ORDER BY checked_at_ms DESC, r.id DESC
+          PARTITION BY provider, source, departure_date, return_date ORDER BY checked_at_ms DESC, r.id DESC
         ) AS rank
       FROM calendar_runs r JOIN calendar_prices p ON p.run_id = r.id
       WHERE market = ? AND departure_date BETWEEN ? AND ?
         AND julianday(return_date) - julianday(departure_date) BETWEEN ? AND ?
         AND (? IS NULL OR departure_date = ?)
     )
-    SELECT provider, departureDate, returnDate, checkedAtMs, fare, status,
+    SELECT provider, source, departureDate, returnDate, checkedAtMs, fare, status,
       (SELECT p.indicative_fare_minor FROM calendar_runs r JOIN calendar_prices p ON p.run_id = r.id
-        WHERE r.provider = prices.provider AND r.market = ? AND r.status = 'complete'
+        WHERE r.provider = prices.provider AND r.source = prices.source AND r.source <> 'unverified'
+          AND r.market = ? AND r.status = 'complete'
           AND p.departure_date = prices.departureDate AND p.return_date = prices.returnDate
           AND (r.checked_at_ms, r.id) < (prices.checkedAtMs, prices.id)
         ORDER BY r.checked_at_ms DESC, r.id DESC LIMIT 1) AS prior,
-      EXISTS(SELECT 1 FROM calendar_runs r WHERE r.provider = prices.provider AND r.market = ?
+      EXISTS(SELECT 1 FROM calendar_runs r WHERE r.provider = prices.provider AND r.source = prices.source AND r.market = ?
         AND r.request_json = prices.request_json AND (r.checked_at_ms, r.id) > (prices.checkedAtMs, prices.id)) AS superseded
     FROM prices WHERE rank = 1 ORDER BY departureDate, returnDate, provider
   `)
     .all(
       market,
       from,
-      offset(from, windowDays - 1),
+      through,
       watch.minNights,
       watch.maxNights,
       watch.departureDate ?? null,
@@ -109,7 +144,7 @@ function calendar(db: DatabaseSync, watch: CalendarWatch, from: string, now: num
   return rows.map(({ superseded, ...row }) => ({
     ...row,
     nights: duration(row.departureDate, row.returnDate),
-    synthetic: isSynthetic(row.provider),
+    synthetic: row.source === "synthetic",
     stale: Boolean(superseded) || now - row.checkedAtMs >= staleAfterMs,
   }));
 }
@@ -117,29 +152,69 @@ function calendar(db: DatabaseSync, watch: CalendarWatch, from: string, now: num
 interface FlightMarket {
   provider: string;
   origin: string;
+  destination: string;
 }
 
 function flightMarkets(db: DatabaseSync, watch: CalendarWatch, dates: { departureDate: string; returnDate: string }) {
   const candidates = db
     .prepare(`
-    SELECT DISTINCT provider, json_extract(request, '$.origin') AS origin
+    SELECT DISTINCT provider, json_extract(request, '$.origin') AS origin, json_extract(request, '$.destination') AS destination
     FROM flight_searches JOIN flight_runs ON search_id = flight_searches.id
-    WHERE json_extract(request, '$.destination') = ?
+    WHERE json_extract(request, '$.destination') IN (SELECT value FROM json_each(?))
       AND json_extract(request, '$.departureDate') = ? AND json_extract(request, '$.returnDate') = ?
       AND json_extract(request, '$.adults') = ? AND json_extract(request, '$.currency') = ?
       AND json_extract(request, '$.cabin') = ?
   `)
     .all(
-      watch.destination,
+      JSON.stringify([watch.destination, ...watch.alternativeDestinations]),
       dates.departureDate,
       dates.returnDate,
       watch.adults,
       watch.currency,
       watch.cabin,
     ) as unknown as FlightMarket[];
-  return candidates.filter(
-    ({ origin }) => watch.secondaryAirports.includes(origin) && origin !== watch.discoveryAirport,
-  );
+  const routes = new Set(watchComparisonRoutes(watch).map(({ origin, destination }) => `${origin}/${destination}`));
+  return candidates.filter(({ origin, destination }) => routes.has(`${origin}/${destination}`));
+}
+
+function qualifyingDeals(watch: CalendarWatch, cells: ReturnType<typeof calendar>) {
+  const thresholds = watchThresholds(watch, watch.discoveryThresholds);
+  return cells
+    .filter(
+      (row) =>
+        row.status === "complete" && !row.stale && meetsFareThreshold(row.fare, row.prior ?? undefined, thresholds),
+    )
+    .sort((a, b) => a.fare - b.fare);
+}
+
+export function globalDeals(
+  db: DatabaseSync,
+  watches: (CalendarWatch & { archived: boolean })[],
+  today: string,
+  now: number,
+) {
+  return watches
+    .filter((watch) => watch.enabled && !watch.archived)
+    .flatMap((watch) => {
+      const through = offset(today, watch.bookingHorizonDays);
+      const deals = qualifyingDeals(watch, calendar(db, watch, today, now, through)).filter(
+        (deal) => deal.returnDate <= through,
+      );
+      const best = deals[0];
+      if (!best) return [];
+      return [
+        {
+          ...best,
+          watchId: watch.id,
+          destination: watch.destination,
+          destinationName: watch.destinationName,
+          origin: watch.discoveryAirport,
+          currency: watch.currency,
+          adults: watch.adults,
+          matches: new Set(deals.map((row) => `${row.departureDate}/${row.returnDate}`)).size,
+        },
+      ];
+    });
 }
 
 export function watchPrices(
@@ -152,14 +227,7 @@ export function watchPrices(
   selected?: { departureDate: string; returnDate: string },
 ) {
   const cells = calendar(db, watch, from, now);
-  const deals = cells
-    .filter(
-      (row) =>
-        row.status === "complete" &&
-        !row.stale &&
-        meetsFareThreshold(row.fare, row.prior ?? undefined, watch.discoveryThresholds),
-    )
-    .sort((a, b) => a.fare - b.fare);
+  const deals = qualifyingDeals(watch, cells);
   const dates = selected ?? deals[0] ?? cells[0];
   if (!dates) return { cells, deals, selection: null, comparisons: [], history: [] };
   const selection = { departureDate: dates.departureDate, returnDate: dates.returnDate };
@@ -172,8 +240,8 @@ export function watchPrices(
   };
   const markets = flightMarkets(db, watch, selection);
   const comparisons = markets
-    .flatMap(({ provider, origin }) => {
-      const flight: FlightSearchRequest = { ...request, origin };
+    .flatMap(({ provider, origin, destination }) => {
+      const flight: FlightSearchRequest = { ...request, origin, destination };
       const current = store.latest(provider, flight, { nowMs: now, staleAfterMs });
       if (!current) return [];
       const price = current.lastPrice;
@@ -191,6 +259,7 @@ export function watchPrices(
         {
           provider,
           origin,
+          destination,
           status: current.latest.response.status,
           price: price ?? null,
           costs: total,
@@ -221,21 +290,24 @@ export function watchPrices(
       ...selection,
       provider,
       origin: watch.discoveryAirport,
+      destination: watch.destination,
       checkedAtMs: row.checkedAtMs,
       fare: row.indicativeFareMinor,
       status: row.status,
       kind: "indicative",
-      synthetic: isSynthetic(provider),
+      source: row.source,
+      synthetic: row.source === "synthetic",
     })),
   );
-  const verified = markets.flatMap(({ provider, origin }) =>
-    store.history(provider, { ...request, origin }, 90).flatMap(({ response, checkedAtMs }) =>
+  const verified = markets.flatMap(({ provider, origin, destination }) =>
+    store.history(provider, { ...request, origin, destination }, 90).flatMap(({ response, checkedAtMs }) =>
       response.status === "success"
         ? [
             {
               ...selection,
               provider,
               origin,
+              destination,
               checkedAtMs,
               fare: response.options.reduce((min, option) => Math.min(min, option.groupFareMinor), Infinity),
               status: "success",

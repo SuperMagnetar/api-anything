@@ -11,7 +11,7 @@ import {
   priceHistory,
   tag,
 } from "./charts.js";
-import { costForm, readCost, readWatch, summarizeThreshold, watchEditor } from "./forms.js";
+import { costForm, importEditor, readCost, readWatch, summarizeThreshold, watchEditor } from "./forms.js";
 
 const content = document.querySelector("#content");
 const main = document.querySelector("#main");
@@ -26,7 +26,7 @@ const pages = {
   settings: "Settings",
 };
 const cities = { FCO: "Rome", LIS: "Lisbon", AKL: "Auckland", CDG: "Paris", HND: "Tokyo", LHR: "London" };
-const name = (watch) => escape(cities[watch.destination] ?? watch.destination);
+const name = (watch) => escape(watch.destinationName ?? cities[watch.destination] ?? watch.destination);
 const route = (origin, destination) => `${escape(origin)} → ${escape(destination)}`;
 const count = (value) => Number(value).toLocaleString("en");
 let state;
@@ -158,21 +158,24 @@ function recent() {
 }
 
 function deals() {
-  const data = state.prices?.deals ?? [];
+  const rows = state.globalDeals;
   return panel(
-    "Discovered deals",
-    "Complete, current quotes meeting the discovery thresholds",
-    data.length
-      ? `<ul class="list">${data
-          .slice(0, 6)
+    "Deals across destinations",
+    "Best current qualifying fare per enabled watch within its booking horizon",
+    rows.length
+      ? `<ul class="list deals-list">${rows
           .map(
-            (row) => `<li>
-      <button class="link" data-pair="${row.departureDate}/${row.returnDate}">${dateLabel(row.departureDate)} to ${dateLabel(row.returnDate)}</button>
-      <div class="num"><strong>${money(row.fare, state.watch.currency)}</strong>
-      <small>${labels(row, "indicative")}</small></div></li>`,
+            (row) => `<li><div>
+        <button class="link" data-deal-watch="${escape(row.watchId)}" data-pair="${row.departureDate}/${row.returnDate}">
+          ${name(row)} · ${route(row.origin, row.destination)}</button>
+        <small>${dateLabel(row.departureDate)} to ${dateLabel(row.returnDate)} · ${row.nights} nights · ${count(row.matches)} qualifying trips</small>
+      </div><div class="num"><strong>${money(row.fare, row.currency)}</strong>
+        <small>Group airfare · ${row.adults} ${row.adults === 1 ? "adult" : "adults"}</small>
+        <small>${labels(row, "indicative")}</small>
+      </div></li>`,
           )
           .join("")}</ul>`
-      : empty("No quotes in this window meet the thresholds."),
+      : empty("No current fares meet the thresholds on enabled watches."),
   );
 }
 
@@ -185,7 +188,7 @@ function comparisons() {
       const ranked = Boolean(row.costs && !row.price?.stale);
       const position = ranked ? ++rank : "—";
       const air = money(row.price?.groupFareMinor, currency);
-      return `<tr><td>${position}</td><td><strong>${escape(row.origin)}</strong><small>${escape(row.provider)}</small></td>
+      return `<tr><td>${position}</td><td><strong>${route(row.origin, row.destination)}</strong><small>${escape(row.provider)}</small></td>
       <td>${row.price ? labels({ ...row, stale: row.price.stale }, "verified") : tag(row.status)}</td>
       <td class="num">${air}</td><td class="num">${money(row.costs?.drivingMinor, currency, false)}</td>
       <td class="num">${money(row.costs?.parkingMinor, currency, false)}</td>
@@ -196,7 +199,7 @@ function comparisons() {
     "Secondary-airport comparison",
     "Group totals include fuel and parking. Stale fares and missing cost settings are unranked.",
     rows.length
-      ? `<div class="scroll"><table><thead><tr><th>Rank</th><th>Airport</th><th>Price status</th>
+      ? `<div class="scroll"><table><thead><tr><th>Rank</th><th>Route</th><th>Price status</th>
       <th class="num">Airfare</th><th class="num">Fuel</th><th class="num">Parking</th><th class="num">Total</th></tr></thead>
       <tbody>${markup}</tbody></table></div>`
       : empty("No exact-date observations for these secondary airports."),
@@ -204,17 +207,22 @@ function comparisons() {
 }
 
 function queue(compact = false) {
+  const dateRange = (first, last) => (first === last ? dateLabel(first) : `${dateLabel(first)}–${dateLabel(last)}`);
   return panel(
     "Search queue",
     `${state.pending} pending · calendar discovery and exact-date verification`,
     state.jobs.length
-      ? `<div class="scroll"><table><thead><tr><th>Route</th><th>Kind</th><th>Job</th><th>Outcome</th></tr></thead>
+      ? `<div class="scroll"><table><thead><tr><th>Route</th><th>Dates</th><th>Trip</th><th>Priority</th><th>Execution</th></tr></thead>
       <tbody>${state.jobs
         .slice(0, compact ? 4 : 40)
         .map(
-          (job) => `<tr><td><strong>${route(job.origin, job.destination)}</strong>
-      <small>${job.date ? dateLabel(job.date) : escape(job.sweep)}</small></td><td>${escape(job.kind)}</td>
-      <td>${tag(job.status)}</td><td>${job.outcome ? tag(job.outcome) : "—"}</td></tr>`,
+          (job) => `<tr>
+      <td><strong>${route(job.origin, job.destination)}</strong><small>#${job.id} · ${escape(job.kind)} · Sweep ${dateLabel(job.sweep)}</small></td>
+      <td>Out ${dateRange(job.departureFrom, job.departureThrough)}<small>Back ${dateRange(job.returnFrom, job.returnThrough)}</small></td>
+      <td>${job.minNights === job.maxNights ? job.minNights : `${job.minNights}–${job.maxNights}`} nights
+        <small>${job.adults} ${job.adults === 1 ? "adult" : "adults"} · ${escape(job.cabin)}</small></td>
+      <td>${tag(job.priority)}</td><td>${tag(job.status)}${job.outcome ? `<small>${tag(job.outcome)}</small>` : ""}</td>
+      </tr>`,
         )
         .join("")}</tbody></table></div>`
       : empty("No jobs in this database."),
@@ -226,7 +234,9 @@ function workload() {
   const estimate = state.workload;
   return panel(
     "Estimated workload",
-    state.watch ? `${name(state.watch)} · rolling from ${dateLabel(state.today)}` : "",
+    state.watch
+      ? `${name(state.watch)} · rolling from ${dateLabel(state.today)}${state.nextSweepDate && state.nextSweepDate > state.today ? ` · Next sweep ${dateLabel(state.nextSweepDate)}` : ""}`
+      : "",
     estimate
       ? `<ul class="list">
       <li><span>Calendar searches within budget</span><strong>${count(estimate.calendarSearches)} of ${count(estimate.availableCalendarWindows)}</strong></li>
@@ -249,7 +259,7 @@ function overview() {
     heading("Flight overview", headingText, `${watchPicker()}<button class="primary" data-new>Add watch</button>`) +
     `<div class="metrics">
       ${metric("Lowest discovered fare", best ? money(best.fare, watch.currency) : "—", best ? `Indicative${best.synthetic ? " · Synthetic" : ""}` : "No qualifying price")}
-      ${metric("Matching deals", count(prices?.deals.length ?? 0), "Visible calendar window")}
+      ${metric("Matching deals", count(state.globalDeals.reduce((total, row) => total + row.matches, 0)), "Across enabled destinations")}
       ${metric("Pending jobs", count(state.pending), "Discovery and verification")}
       ${metric("Providers observed", count(state.providers.length), `${state.providers.filter(cooldown).length} in cooldown`)}
     </div>
@@ -263,17 +273,18 @@ function watchlist() {
     heading(
       "Destination watchlist",
       "Manage routes, trip windows and price thresholds.",
-      '<button class="primary" data-new>Add watch</button>',
+      '<button data-import>Bulk import</button><button class="primary" data-new>Add watch</button>',
     ) +
     (state.watches.length
       ? `<div class="watch-grid">${state.watches
           .map(
             (watch) => `<article class="watch-card">
-      <div class="badges">${tag(watch.archived ? "archived" : "active")}</div><h2>${name(watch)}</h2>
+      <div class="badges">${tag(watch.archived ? "archived" : watch.enabled ? "active" : "disabled")}${tag(`${watch.priority}-priority`)}</div><h2>${name(watch)}</h2>
       <p>${route(watch.discoveryAirport, watch.destination)} · ${watch.minNights}–${watch.maxNights} nights · ${watch.bookingHorizonDays}-day horizon</p>
-      <p>${escape(watch.secondaryAirports.join(", ") || "No secondary airports")}</p>
-      <p>${escape(summarizeThreshold(watch.discoveryThresholds, watch.currency))}</p>
+      <p>${escape(watch.secondaryAirports.join(", ") || "No secondary airports")}${watch.alternativeDestinations.length ? ` · Alternatives ${escape(watch.alternativeDestinations.join(", "))}` : ""}</p>
+      <p>${escape(summarizeThreshold(watch.discoveryThresholds, watch.currency))} · ${watch.thresholdBasis === "person" ? "per person" : "whole party"} · Every ${watch.refreshDays}d</p>
       <div class="actions"><button data-watch="${escape(watch.id)}">Open</button><button data-edit="${escape(watch.id)}">Edit</button>
+      <button data-enable="${escape(watch.id)}" data-enabled="${watch.enabled}">${watch.enabled ? "Disable" : "Enable"}</button>
       <button data-archive="${escape(watch.id)}" data-archived="${watch.archived}">${watch.archived ? "Restore" : "Archive"}</button></div>
     </article>`,
           )
@@ -436,11 +447,19 @@ document.addEventListener("click", async (event) => {
   const { dataset } = button;
   try {
     if ("new" in dataset) openEditor();
-    else if ("close" in dataset) dialog.close();
+    else if ("import" in dataset) {
+      dialog.innerHTML = importEditor();
+      dialog.showModal();
+    } else if ("close" in dataset) dialog.close();
     else if (dataset.edit) openEditor(state.watches.find((watch) => watch.id === dataset.edit));
     else if (dataset.watch) {
       location.hash = "overview";
       await selectWatch(dataset.watch);
+    } else if (dataset.enable) {
+      const enabled = dataset.enabled !== "true";
+      await api("/api/watch/enabled", { watchId: dataset.enable, enabled });
+      await load();
+      notify(enabled ? "Watch enabled." : "Watch disabled.");
     } else if (dataset.archive) {
       await api("/api/archive", { watchId: dataset.archive, archived: dataset.archived !== "true" });
       await selectWatch(undefined);
@@ -500,6 +519,11 @@ document.addEventListener("submit", async (event) => {
       dialog.close();
       await selectWatch(saved.id);
       notify("Watch saved.");
+    } else if (form.id === "watch-import-form") {
+      const { added, skipped } = await api("/api/watch/import", { codes: new FormData(form).get("codes") });
+      dialog.close();
+      await load();
+      notify(`Imported ${added.length} watches · ${skipped.length} already present`);
     } else if (form.id === "cost-form") {
       await api("/api/cost", readCost(form));
       activeCost = undefined;

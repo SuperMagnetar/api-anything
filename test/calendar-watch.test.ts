@@ -219,3 +219,63 @@ test("rate limits persist across restart and leave later jobs queued", async (co
     reopened.close();
   }
 });
+
+test("watch priorities and refresh intervals govern explicit sweeps while disabled jobs pause", async (t) => {
+  const store = new FlightStore(":memory:");
+  t.after(() => store.close());
+  store.watches.save({ ...config, id: "a-low", priority: "low", refreshDays: 3 });
+  store.watches.save({ ...config, id: "z-high", priority: "high" });
+  assert.equal(store.watches.enqueue("2027-04-01"), 2);
+  const first = store.watches.claimNext();
+  assert.equal(first?.watch.id, "z-high");
+  store.watches.finish(first!, "empty");
+  assert.equal(store.watches.setEnabled("a-low", false), true);
+  assert.equal(store.watches.claimNext(), undefined);
+  assert.equal(store.watches.queuedCount(), 0);
+  assert.equal(store.watches.setEnabled("a-low", true), true);
+  assert.equal(store.watches.claimNext()?.watch.id, "a-low");
+  assert.equal(store.watches.enqueue("2027-04-02", "a-low"), 0);
+  assert.equal(store.watches.enqueue("2027-04-04", "a-low"), 1);
+});
+
+test("exceptional per-person prices queue deduplicated alternate and secondary routes", async (t) => {
+  const store = new FlightStore(":memory:");
+  t.after(() => store.close());
+  const watch = store.watches.save({
+    ...config,
+    id: "munich",
+    destination: "MUC",
+    alternativeDestinations: ["FRA", "fra", "MUC", "OKC"],
+    secondaryAirports: ["DFW", "dfw"],
+    adults: 2,
+    thresholdBasis: "person",
+    discoveryThresholds: { absoluteMaxMinor: 65_000, historicalDropPercent: 30 },
+    maxComparisons: 4,
+  });
+  assert.equal(store.watches.enqueue("2027-04-01", watch.id), 1);
+  const queued = store.watches.jobs()[0];
+  assert.ok(queued?.kind === "discovery");
+  const request = queued.request;
+  const quote = { departureDate: "2027-04-04", returnDate: "2027-04-05", indicativeFareMinor: 120_000 };
+  store.calendar.record(
+    DRY_RUN_PROVIDER,
+    request,
+    {
+      status: "complete",
+      quotes: [{ ...quote, indicativeFareMinor: 180_000 }],
+    },
+    { checkedAtMs: 1, elapsedMs: 0 },
+  );
+  const result = await runCalendarDryRun(store, {
+    calendar: [{ status: "complete", quotes: [quote] }],
+    flights: [],
+    maxJobs: 1,
+  });
+  assert.equal(result.processed, 1);
+  assert.deepEqual(
+    store.watches
+      .jobs()
+      .flatMap((job) => (job.kind === "verification" ? [`${job.request.origin}/${job.request.destination}`] : [])),
+    ["OKC/FRA", "DFW/MUC", "DFW/FRA", "DFW/OKC"],
+  );
+});
