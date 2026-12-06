@@ -1360,7 +1360,7 @@ thresholds.
 The optional systemd worker uses the existing SQLite file. It starts idle
 on a stopped database and resumes persisted running intent after a reboot
 only if an operator previously started monitoring. It limits service
-execution to 24 attempts in any rolling 24 hours and at least three minutes
+execution to 24 attempts by default in any rolling 24 hours and at least three minutes
 between attempts. Interrupted attempts conservatively consume an attempt
 slot. Individual watches wait at least 3, 6, or 12 hours between attempts
 according to high, normal, or low priority. After completing a cycle, the
@@ -1482,8 +1482,10 @@ validation.
 
 In normal mode, **Settings → Monitoring limits** persists the daily attempt
 cap, the global gap, and the route-session opt-in. The controls accept
-1–24 attempts per rolling day and gaps from 180 seconds to 24 hours.
-They cannot raise the original ceilings. The priority-based watch spacing,
+1–480 attempts per rolling day and gaps from 180 seconds to 24 hours.
+The default remains 24 attempts. The maximum is the theoretical number
+of three-minute slots in a day and does not change provider request
+restrictions, per-watch pacing, cooldowns, or suspension behavior. The priority-based watch spacing,
 cooldowns, and per-watch budgets still apply. The worker reads these
 settings before selecting the next attempt.
 
@@ -1553,3 +1555,35 @@ requested dates. Attempts with an admitted calendar request averaged
 25.40 seconds overall. This mixed baseline and the localhost benchmark
 above describe different workloads. Live retained-session overhead,
 coverage, and completion time remain unmeasured.
+
+
+#### Configurable rolling daily limit
+
+The dashboard and scheduler share one validated range of 1–480 attempts per
+rolling day. SQLite keeps the selected limit in the existing settings row.
+The scheduler calculates the budget expiry independently of the minimum-gap
+timer, so a previously exhausted lower budget cannot leave a stale hold
+after an operator changes it. Bounded runs honor the daily cap as well.
+Existing cooldown and automatic suspension behavior applies at every limit.
+
+The Settings form updates the refresh estimate as the operator changes the
+limit or gap. It counts the scheduler's actual adjacent-month windows
+across enabled, supported, non-archived watches. It accounts for the global
+budget, the minimum gap, per-watch spacing, and rotation when a watch's
+budget requires multiple cycles. It estimates a full pass over the booking
+horizons. Actual execution time, retries, and cooldowns can extend it.
+
+The localhost Chromium regression saved 48 through the dashboard form and
+confirmed it survived reload on an isolated database. The active settings
+were left at 24 attempts, a 180-second minimum gap, and retained sessions
+enabled. The pre-deployment backup is
+`/home/api/.local/state/fare-atlas/backups/daily-limit-6Jip1hBp/`.
+
+After restarting the two Fare Atlas units, the production Settings preview
+reported 425 windows. The global limit contributes about 17.8 days at 24
+attempts or 8.9 days at 48, while the full-pass estimate stays at roughly
+123 days because of the current per-watch pacing and refresh settings.
+The production value of 48 was previewed without saving. The active
+24-attempt cap held the worker until its next budget slot and no searches
+ran during verification. The live database matched the backup for
+scheduler state, settings, attempts, cooldowns, observations, and jobs.

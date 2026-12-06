@@ -4,12 +4,13 @@ import { z } from "zod";
 export const schedulerLimits = {
   minimumGapMs: 180_000,
   dailyAttempts: 24,
+  maximumDailyAttempts: 480,
   heartbeatMaxAgeMs: 15_000,
   routeSpacingHours: { high: 3, normal: 6, low: 12 },
   minimumRefreshDays: { high: 7, normal: 10, low: 14 },
 };
 export const monitoringLimitsSchema = z.object({
-  dailyAttempts: z.number().int().min(1).max(schedulerLimits.dailyAttempts),
+  dailyAttempts: z.number().int().min(1).max(schedulerLimits.maximumDailyAttempts),
   minimumGapMs: z.number().int().multipleOf(1000).min(schedulerLimits.minimumGapMs).max(86_400_000),
   reuseRouteSessions: z.boolean(),
 });
@@ -60,6 +61,38 @@ export function setMonitoringLimits(db: DatabaseSync, input: unknown) {
     ON CONFLICT(id) DO UPDATE SET settings=excluded.settings
   `).run(JSON.stringify(settings));
   return getMonitoringLimits(db);
+}
+
+const dayMs = 86_400_000;
+
+export function monitoringBudgetUntil(db: DatabaseSync, now: number, limit: number) {
+  const attempt = db
+    .prepare(`
+    SELECT started_ms FROM calendar_scheduler_attempts
+    WHERE started_ms > ? ORDER BY started_ms DESC, id DESC LIMIT 1 OFFSET ?
+  `)
+    .get(now - dayMs, limit - 1);
+  return attempt ? Number(attempt.started_ms) + dayMs : 0;
+}
+
+export function monitoringLastAttemptEnd(db: DatabaseSync) {
+  const row = db
+    .prepare(`
+    SELECT started_ms + COALESCE(json_extract(result,'$.elapsedMs'),0) AS at
+    FROM calendar_scheduler_attempts ORDER BY id DESC LIMIT 1
+  `)
+    .get();
+  return Number(row?.at ?? 0);
+}
+
+export function monitoringPacedUntil(db: DatabaseSync) {
+  const row = db.prepare("SELECT next_ms FROM calendar_scheduler WHERE id=1").get();
+  const next = Number(row?.next_ms ?? 0);
+  // Older workers wrote the rolling budget expiry into the pacing field.
+  const legacyBudget = db
+    .prepare("SELECT 1 FROM calendar_scheduler_attempts WHERE started_ms=? LIMIT 1")
+    .get(next - dayMs);
+  return legacyBudget ? 0 : next;
 }
 
 export function schedulerStatus(db: DatabaseSync, now: number) {
@@ -115,10 +148,13 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
     FROM calendar_scheduler_watches ORDER BY due_ms, watch_id
   `)
     .all();
+  const limits = getMonitoringLimits(db);
   return {
     ...control,
+    pacedUntilMs: Math.max(monitoringPacedUntil(db), monitoringLastAttemptEnd(db) + limits.minimumGapMs),
+    budgetUntilMs: monitoringBudgetUntil(db, now, limits.dailyAttempts),
     serviceOnline: control.heartbeatMs > now - schedulerLimits.heartbeatMaxAgeMs,
-    limits: getMonitoringLimits(db),
+    limits,
     totals,
     recent,
     upcoming,

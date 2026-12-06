@@ -378,7 +378,7 @@ test("monitoring controls require an online service, honor same-origin checks an
   assert.equal(
     (
       await post("/api/scheduler/limits", {
-        dailyAttempts: 25,
+        dailyAttempts: 481,
         minimumGapMs: 180_000,
         reuseRouteSessions: true,
       })
@@ -388,7 +388,7 @@ test("monitoring controls require an online service, honor same-origin checks an
   assert.equal(
     (
       await post("/api/scheduler/limits", {
-        dailyAttempts: 6,
+        dailyAttempts: 48,
         minimumGapMs: 240_000,
         reuseRouteSessions: true,
       })
@@ -406,7 +406,7 @@ test("monitoring controls require an online service, honor same-origin checks an
     assert.equal(reopened.scheduler().mode, "paused");
     assert.equal(reopened.scheduler().controls, false);
     assert.equal(reopened.scheduler().limits.reuseRouteSessions, true);
-    assert.equal(reopened.scheduler().limits.dailyAttempts, 6);
+    assert.equal(reopened.scheduler().limits.dailyAttempts, 48);
     assert.equal(reopened.scheduler().limits.minimumGapMs, 240_000);
   } finally {
     reopened.close();
@@ -435,6 +435,18 @@ test("Chromium operates all three monitoring controls on a local dashboard witho
     await page.getByText("paused · Service online", { exact: true }).waitFor();
     await stop.click();
     await page.getByText("stopped · Service online", { exact: true }).waitFor();
+    await page.getByRole("link", { name: "Settings", exact: true }).click();
+    const cap = page.getByLabel("Attempts per rolling day");
+    assert.equal(await cap.inputValue(), "24");
+    const estimate = page.locator("#monitoring-estimate");
+    const initialEstimate = await estimate.textContent();
+    await cap.fill("48");
+    assert.notEqual(await estimate.textContent(), initialEstimate);
+    await page.getByRole("button", { name: "Save monitoring limits" }).click();
+    await page.getByText("Monitoring limits saved.", { exact: true }).waitFor();
+    await page.reload();
+    assert.equal(await cap.inputValue(), "48");
+    await page.getByRole("link", { name: "Search queue", exact: true }).click();
     state.store.holdProvider("google-flights-passive", 60_000, state.clock());
     await page.reload();
     await start.waitFor();

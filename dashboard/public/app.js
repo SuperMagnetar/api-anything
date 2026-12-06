@@ -383,16 +383,27 @@ function notificationPanel() {
   );
 }
 
+function refreshEstimate(dailyAttempts, gapSeconds) {
+  const workload = state.scheduler.refreshWorkload;
+  if (!workload?.attempts) return "No eligible calendar windows.";
+  if (dailyAttempts < 1 || gapSeconds < 1 || !Number.isFinite(dailyAttempts + gapSeconds)) return "";
+  const globalDays = Math.max(workload.attempts / dailyAttempts, ((workload.attempts - 1) * gapSeconds) / 86_400);
+  const days = (value) => Math.ceil(value * 10) / 10;
+  return `About ${days(Math.max(globalDays, workload.routeFloorDays))} days or more for ${count(workload.attempts)} windows. Global limits alone require about ${days(globalDays)} days.`;
+}
+
 function monitoringSettings() {
   const limits = state.scheduler.limits;
-  if (!state.scheduler.controls || typeof limits.reuseRouteSessions !== "boolean") return "";
+  if (!state.scheduler.controls || !limits.maximumDailyAttempts) return "";
   return panel(
     "Monitoring limits",
     "",
     `<form id="monitoring-limits">
-    <label>Attempts per rolling day<input type="number" name="dailyAttempts" min="1" max="24" value="${limits.dailyAttempts}" required></label>
+    <label>Attempts per rolling day<input type="number" name="dailyAttempts" min="1" max="${limits.maximumDailyAttempts}" value="${limits.dailyAttempts}" required></label>
     <label>Seconds between attempts<input type="number" name="gap" min="180" max="86400" value="${limits.minimumGapMs / 1000}" required></label>
     <label><input type="checkbox" name="reuse" ${limits.reuseRouteSessions ? "checked" : ""}> Reuse a compatible priced calendar tab</label>
+    <p><output id="monitoring-estimate" aria-live="polite">${refreshEstimate(limits.dailyAttempts, limits.minimumGapMs / 1000)}</output>
+    <small>Full booking horizons for enabled supported watches. Search time, retries, and cooldowns can extend this estimate.</small></p>
     <button type="submit">Save monitoring limits</button>
   </form>`,
   );
@@ -617,6 +628,15 @@ document.addEventListener("change", (event) => {
     pair = undefined;
     void load();
   }
+});
+
+document.addEventListener("input", (event) => {
+  const form = event.target.form;
+  if (form?.id !== "monitoring-limits") return;
+  const daily = form.elements.namedItem("dailyAttempts");
+  const gap = form.elements.namedItem("gap");
+  form.querySelector("#monitoring-estimate").textContent =
+    daily.validity.valid && gap.validity.valid ? refreshEstimate(daily.valueAsNumber, gap.valueAsNumber) : "";
 });
 
 document.addEventListener("submit", async (event) => {

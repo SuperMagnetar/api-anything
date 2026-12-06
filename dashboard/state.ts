@@ -9,6 +9,7 @@ import {
   schedulerStatus,
   setMonitoringLimits,
 } from "../src/flights/watch/scheduler-control.js";
+import { refreshWorkload, supported } from "../src/flights/watch/scheduler-plan.js";
 import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
 import { destinationPresets, destinationWatch, importCodes } from "./destinations.js";
@@ -137,31 +138,29 @@ export class DashboardState {
   scheduler() {
     const snapshot = schedulerStatus(this.#db, this.clock());
     const timing = this.store.providerTiming("google-flights-passive");
-    const next = this.watches()
-      .filter(
-        (watch) =>
-          watch.enabled &&
-          !watch.archived &&
-          !watch.departureDate &&
-          watch.adults === 1 &&
-          watch.cabin === "economy" &&
-          watch.currency === "USD",
-      )
-      .map((watch) => {
-        const cursor = snapshot.upcoming.find((row) => row.watchId === watch.id);
-        return Math.max(
-          Number(cursor?.dueAtMs ?? 0),
-          cursor ? Number(cursor.lastAtMs) + schedulerLimits.routeSpacingHours[watch.priority] * 3_600_000 : 0,
-          (timing.lastCheckedAtMs ?? 0) + watch.minIntervalMs,
-        );
-      });
+    const active = this.watches().filter((watch) => !watch.archived && supported(watch));
+    const next = active.map((watch) => {
+      const cursor = snapshot.upcoming.find((row) => row.watchId === watch.id);
+      return Math.max(
+        Number(cursor?.dueAtMs ?? 0),
+        cursor ? Number(cursor.lastAtMs) + schedulerLimits.routeSpacingHours[watch.priority] * 3_600_000 : 0,
+        (timing.lastCheckedAtMs ?? 0) + watch.minIntervalMs,
+      );
+    });
     return {
       ...snapshot,
+      refreshWorkload: refreshWorkload(active, day(this.clock())),
       controls: this.schedulerControls && !this.demo,
       ...timing,
       nextExecutionMs:
         snapshot.mode === "running" && snapshot.serviceOnline && next.length
-          ? Math.max(this.clock(), Math.min(...next), snapshot.pacedUntilMs, timing.cooldownUntilMs ?? 0)
+          ? Math.max(
+              this.clock(),
+              Math.min(...next),
+              snapshot.pacedUntilMs,
+              snapshot.budgetUntilMs,
+              timing.cooldownUntilMs ?? 0,
+            )
           : null,
     };
   }

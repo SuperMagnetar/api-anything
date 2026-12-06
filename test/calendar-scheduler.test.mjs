@@ -274,3 +274,24 @@ test("a scheduled job reuses overlapping precise prices from earlier in the same
   assert.equal(cached.jobId, initial.id);
   assert.equal(store.watches.job(initial.id).status, "done");
 });
+
+test("raising the rolling window cap releases only the old budget hold", (t) => {
+  const { file, watch } = setup(t);
+  const now = Date.parse("2027-02-01T12:00Z");
+  const state = new SchedulerState(file);
+  try {
+    const work = state.work([watch], now)[0];
+    for (let i = 0; i < 26; i++) state.begin(work, now + i * 1000);
+    assert.ok(state.budgetUntil(now + 26_000, 24) > now);
+    assert.equal(state.budgetUntil(now + 26_000, 48), 0);
+    for (let i = 26; i < 48; i++) state.begin(work, now + i * 1000);
+    const legacy = state.budgetUntil(now + 48000, 24);
+    state.pace(legacy);
+    assert.equal(legacy, now + 24_000 + 86_400_000);
+    assert.equal(state.nextAt(), 0);
+    assert.equal(state.budgetUntil(now + 48000, 48), now + 86_400_000);
+    assert.equal(state.budgetUntil(now + 48000, 49), 0);
+  } finally {
+    state.close();
+  }
+});

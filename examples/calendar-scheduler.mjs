@@ -274,7 +274,9 @@ async function main(file, command, args) {
     if (!active) {
       if (command !== "status") state.control(command === "pause" ? "paused" : "stopped");
       const status = state.status();
-      const next = state.work(watches(), Date.now())[0];
+      const now = Date.now();
+      const next = state.work(watches(), now, true)[0];
+      const limits = state.limits();
       const probe = await store.claimProvider("calendar-browser-scheduler");
       probe?.();
       const timing = store.providerTiming(provider);
@@ -288,7 +290,9 @@ async function main(file, command, args) {
               status.mode === "running" && !probe && next
                 ? Math.max(
                     next.next,
-                    status.nextAtMs,
+                    state.nextAt(),
+                    state.budgetUntil(now, limits.dailyAttempts),
+                    state.lastAttemptEnd() + limits.minimumGapMs,
                     timing.cooldownUntilMs ?? 0,
                     (timing.lastCheckedAtMs ?? 0) + next.watch.minIntervalMs,
                   )
@@ -365,11 +369,15 @@ async function main(file, command, args) {
         if (service) continue;
         break;
       }
-      const budgetUntil = operational ? state.budgetUntil(now, limits.dailyAttempts) : 0;
-      if (budgetUntil) state.pace(budgetUntil);
+      const budgetUntil = state.budgetUntil(now, limits.dailyAttempts);
+      if (command === "once" && budgetUntil) {
+        console.log(JSON.stringify({ status: "budget", nextExecutionMs: budgetUntil }));
+        break;
+      }
       const next = Math.max(
         work.next,
         state.nextAt(),
+        budgetUntil,
         operational ? state.lastAttemptEnd() + limits.minimumGapMs : 0,
         (timing.lastCheckedAtMs ?? 0) + work.watch.minIntervalMs,
       );

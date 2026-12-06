@@ -1,46 +1,23 @@
 import { DatabaseSync } from "node:sqlite";
-import { calendarRequestSchema, epochDay, isoDate } from "../src/flights/calendar/model.ts";
+import { epochDay, isoDate } from "../src/flights/calendar/model.ts";
 import { flightRequestSchema } from "../src/flights/model.ts";
 import { meetsFareThreshold } from "../src/flights/thresholds.ts";
 import { watchComparisonRoutes, watchPriority, watchThresholds } from "../src/flights/watch/model.ts";
 import {
   getMonitoringLimits,
   initScheduler,
+  monitoringBudgetUntil,
+  monitoringLastAttemptEnd,
+  monitoringPacedUntil,
   schedulerControl,
   schedulerLimits,
 } from "../src/flights/watch/scheduler-control.ts";
 
+import { supported, windows } from "../src/flights/watch/scheduler-plan.ts";
+
 const dayMs = 86_400_000;
 export const provider = "google-flights-passive";
-export const supported = (w) =>
-  w.enabled && !w.departureDate && w.adults === 1 && w.currency === "USD" && w.cabin === "economy";
-
-export function windows(watch, day) {
-  const start = epochDay(day);
-  const requests = [];
-  for (let from = start; from <= start + watch.bookingHorizonDays; ) {
-    const date = new Date(from * dayMs);
-    const endOfPair = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 2, 0) / dayMs;
-    for (let nights = watch.minNights; nights <= watch.maxNights; nights++) {
-      const through = Math.min(endOfPair, start + watch.bookingHorizonDays - nights);
-      if (from > through) continue;
-      requests.push(
-        calendarRequestSchema.parse({
-          origin: watch.discoveryAirport,
-          destination: watch.destination,
-          adults: watch.adults,
-          currency: watch.currency,
-          cabin: watch.cabin,
-          mode: "fixed-duration",
-          departure: { from: isoDate(from), through: isoDate(through) },
-          nights,
-        }),
-      );
-    }
-    from = endOfPair + 1;
-  }
-  return requests;
-}
+export { supported, windows };
 
 export class SchedulerState {
   constructor(file) {
@@ -62,22 +39,10 @@ export class SchedulerState {
     this.db.prepare("UPDATE calendar_scheduler_service SET heartbeat_ms=? WHERE id=1").run(ms);
   }
   lastAttemptEnd() {
-    return (
-      this.db
-        .prepare(`
-      SELECT started_ms + COALESCE(json_extract(result,'$.elapsedMs'),0) AS at
-      FROM calendar_scheduler_attempts ORDER BY id DESC LIMIT 1
-    `)
-        .get()?.at ?? 0
-    );
+    return monitoringLastAttemptEnd(this.db);
   }
   budgetUntil(now, limit) {
-    const oldest = this.db
-      .prepare(
-        "SELECT started_ms FROM calendar_scheduler_attempts WHERE started_ms>? ORDER BY started_ms DESC, id DESC LIMIT 1 OFFSET ?",
-      )
-      .get(now - dayMs, limit - 1);
-    return oldest ? oldest.started_ms + dayMs : 0;
+    return monitoringBudgetUntil(this.db, now, limit);
   }
   pace(until) {
     this.db.prepare("UPDATE calendar_scheduler SET next_ms = MAX(next_ms, ?) WHERE id = 1").run(until);
@@ -86,12 +51,13 @@ export class SchedulerState {
     return this.db.prepare("SELECT mode FROM calendar_scheduler WHERE id = 1").get().mode;
   }
   nextAt() {
-    return this.db.prepare("SELECT next_ms FROM calendar_scheduler WHERE id = 1").get().next_ms;
+    return monitoringPacedUntil(this.db);
   }
   status() {
-    const state = this.db.prepare("SELECT mode, next_ms AS nextAtMs FROM calendar_scheduler").get();
+    const state = this.db.prepare("SELECT mode FROM calendar_scheduler").get();
     return {
       ...state,
+      nextAtMs: this.nextAt(),
       watches: this.db.prepare("SELECT * FROM calendar_scheduler_watches ORDER BY watch_id").all(),
       recent: this.db
         .prepare("SELECT * FROM calendar_scheduler_attempts ORDER BY id DESC LIMIT 20")
