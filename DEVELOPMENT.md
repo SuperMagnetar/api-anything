@@ -899,12 +899,41 @@ sources as distinct series.
 The captured pricing request is a POST to
 `/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetCalendarPicker`.
 Exact-date shopping uses `GetShoppingResults` under the same internal RPC
-prefix. The interactive flight search document is `/travel/flights/search`.
-Google's published crawler instructions list the document path and do not
-name either RPC. The omission is insufficient to establish permission for
-direct RPC automation. Native calendar execution remains restricted to its
-existing offline transport. [Google instructions](https://www.google.com/robots.txt)
+prefix. The existing exact-date trigger navigates to `/travel/flights/search`.
+All 65 calendar POSTs across the three local HARs instead reported
+`/travel/flights` as their HTTP referrer. Referrer evidence identifies the
+observed browser context. It cannot establish every navigation in a fresh
+search.
+
+The generic group in Google's crawler instructions explicitly disallows
+`/travel/flights/search`. There is no matching rule for the plain
+`/travel/flights` path or either captured RPC path. Google's US terms restrict
+automation that violates its machine-readable instructions. That rule applies
+to the known exact-date navigation, and does not by itself establish a ban on
+the calendar RPC or all interactions on the plain Flights page. The public
+Google Flights partner docs describe onboarding travel suppliers and provide
+no client contract for automated calendar searches.
+[Google instructions](https://www.google.com/robots.txt)
 [Google terms](https://policies.google.com/terms?hl=en-US)
+[Partner documentation](https://developers.google.com/travel/flights)
+
+The audited calendar traffic includes 62 HTTP 200 responses and three entries
+without an HTTP response. Every request included a browser session field.
+Successful signed-out browsing demonstrates that a Google account is unnecessary
+in that browser flow. It does not establish whether the service enforces the
+session field for a direct request. The previously recorded trigger-document
+429 is a rate stop on the exact-date path. HTTP 200 cancellations in passive
+calendar logs are incomplete responses, not access denials.
+
+No compliant independent workflow has been verified. The known browser
+trigger uses the explicitly disallowed search path, direct RPC use has no
+established access contract, and a user-browsed page is not an independent
+search initiation path. Separately, API Anything requires a private loopback
+target for the native calendar recipe. The offline regression checks that both
+the search page and the actual RPC URL are rejected before transport. No live
+search was sent during the review. Independent initiation needs Google to
+confirm a permitted workflow covering both opening the route and collecting
+calendar prices, along with any session and pacing conditions.
 
 Queue one fixed-duration, one-adult economy USD window for an enabled watch:
 

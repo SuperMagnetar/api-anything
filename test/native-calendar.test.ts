@@ -399,12 +399,19 @@ test("calendar is an ordinary private operation across CLI, REST and MCP", async
   const install = (name: string, url = op.request.url) =>
     saveSite({ ...source, name, operations: [{ ...op, request: { ...op.request, url } }] });
   install("calendar-restricted", "https://www.google.com/travel/flights/search");
+  install(
+    "calendar-direct-rpc",
+    "https://www.google.com/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/GetCalendarPicker",
+  );
   let sent = 0;
   const guardedFetch = async () => {
     sent++;
     return new Response("");
   };
   assert.equal((await call("calendar-restricted", operation, request, { fetchImpl: guardedFetch })).class, "blocked");
+  const directRpc = await call("calendar-direct-rpc", operation, request, { fetchImpl: guardedFetch });
+  assert.equal(directRpc.class, "blocked");
+  assert.match(directRpc.reason ?? "", /private loopback fixtures/);
   assert.equal(
     (
       await call(
