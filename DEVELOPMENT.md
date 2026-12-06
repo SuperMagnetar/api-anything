@@ -1362,8 +1362,7 @@ on a stopped database and resumes persisted running intent after a reboot
 only if an operator previously started monitoring. It limits service
 execution to 24 attempts by default in any rolling 24 hours and at least three minutes
 between attempts. Interrupted attempts conservatively consume an attempt
-slot. Individual watches wait at least 3, 6, or 12 hours between attempts
-according to high, normal, or low priority. After completing a cycle, the
+slot. Compatible windows share the global pacing interval. After completing a destination sweep, the
 minimum refresh delay is 7, 10, or 14 days respectively. Longer configured
 watch intervals still apply. One admitted calendar request per attempt,
 the separate supporting-request limits, and persistent provider cooldowns
@@ -1482,9 +1481,8 @@ validation.
 
 In normal mode, **Settings → Monitoring limits** persists the daily attempt
 cap, the global gap, and the route-session opt-in. The controls accept
-1–480 attempts per rolling day and gaps from 180 seconds to 24 hours.
-The default remains 24 attempts. The maximum is the theoretical number
-of three-minute slots in a day and does not change provider request
+1–480 attempts per rolling day and gaps from 30 seconds to 24 hours.
+The default remains 24 attempts. The daily ceiling remains 480 and does not change provider request
 restrictions, per-watch pacing, cooldowns, or suspension behavior. The priority-based watch spacing,
 cooldowns, and per-watch budgets still apply. The worker reads these
 settings before selecting the next attempt.
@@ -1497,7 +1495,7 @@ The request guard denies all page requests between jobs. Each resumed
 operation rechecks the cooldown and validates the route and requested
 calendar dates. Access instructions are refreshed before reuse when more
 than 15 minutes old. A tab is retired on a route change, an unsafe or
-unusable outcome, a pause or stop, or after five attempts or 13 hours.
+unusable outcome, a pause or stop, or after 13 hours.
 There is one retained tab per worker. When another route is due before a
 compatible window, the worker can move on instead of waiting for affinity.
 
@@ -1587,3 +1585,38 @@ The production value of 48 was previewed without saving. The active
 24-attempt cap held the worker until its next budget slot and no searches
 ran during verification. The live database matched the backup for
 scheduler state, settings, attempts, cooldowns, observations, and jobs.
+
+
+#### Destination sweeps and pacing
+
+The baseline pacing setting remains 180 seconds. Operators can save a gap
+between 30 seconds and 24 hours. The dashboard and worker validate the same
+bounds. The global and per-destination rolling-day budgets, provider
+cooldowns, and suspension safeguards still apply.
+
+An eligible destination sweep retains its cursor across pacing delays and
+budget exhaustion. After a destination reaches its rolling cap, it resumes
+at the next window when a slot opens. A due window in the current sweep
+takes priority and reuses the guarded route tab when it is still eligible.
+A completed sweep starts the effective destination refresh interval. The
+operational minimum refresh delays of 7, 10, or 14 days by priority still
+apply after completion. Older mid-sweep delays are recognized using the
+persisted cursor, and no counter or observation is discarded. Retryable
+failures may get a next-day follow-up without starting a refresh interval.
+Provider refusals still use the existing suspension or no-retry rules.
+
+Settings show initial coverage time and the post-sweep refresh range.
+The estimates account for rolling budgets and pacing. Execution and
+provider delays can extend them. The active settings at deployment were
+48 attempts per rolling day, a 180-second gap, and route reuse enabled.
+The SQLite and unit configuration backup is at
+`/home/api/.local/state/fare-atlas/backups/destination-sweep-D1pm3Abr/`.
+A localhost Chromium regression saved and reloaded 60 seconds on a
+separate database. The active interval was preserved.
+
+The deployed dashboard estimated about 12 days or more for the current
+425 windows at 48 attempts per day, compared with 17.8 days at 24.
+The live limit and gap were unchanged during verification. Both Fare
+Atlas units resumed their prior state, and row comparison against the
+backup found no deployment changes to scheduler counters, queued work,
+prices, watches, or cooldowns.

@@ -8,7 +8,6 @@ import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { browserChoice } from "../src/browser.ts";
 import { FlightStore } from "../src/flights/storage.ts";
-import { schedulerLimits } from "../src/flights/watch/scheduler-control.ts";
 import { provider, SchedulerState, supported, windows } from "./calendar-scheduler-state.mjs";
 
 function processFor(command, args, env = process.env) {
@@ -91,7 +90,6 @@ class BrowserRun {
       this.chrome?.alive() &&
       this.route.driver.alive() &&
       this.route.collector.alive() &&
-      this.route.attempts < 5 &&
       now - this.route.started < 13 * 3_600_000
     );
   }
@@ -128,7 +126,7 @@ class BrowserRun {
             env,
           );
         const collector = script("./passive-calendar.mjs", [file, "USD"]);
-        this.route = { collector, key: routeKey(request), started: Date.now(), attempts: 0 };
+        this.route = { collector, key: routeKey(request), started: Date.now() };
         await waitFor(() => collector.output().includes("collector ready"), 8000);
         this.route.driver = script("./calendar-browser-discovery.mjs", [
           file,
@@ -170,7 +168,6 @@ class BrowserRun {
             return [];
           }
         });
-      session.attempts++;
       session.ready =
         result.retained &&
         !outcomes.some(
@@ -248,7 +245,6 @@ async function main(file, command, args) {
   const service = command === "serve";
   const active = service || command === "start" || command === "once";
   const operational = active && command !== "once";
-  const gap = operational ? schedulerLimits.minimumGapMs : 30_000;
   const max = Number(values.max ?? 2);
   if (active && (!values.live || (command === "once" && (!Number.isInteger(max) || max < 1 || max > 10))))
     throw new Error("Live execution requires --live. A bounded run accepts --max 1 through 10.");
@@ -275,7 +271,7 @@ async function main(file, command, args) {
       if (command !== "status") state.control(command === "pause" ? "paused" : "stopped");
       const status = state.status();
       const now = Date.now();
-      const next = state.work(watches(), now, true)[0];
+      const next = state.work(watches(), now)[0];
       const limits = state.limits();
       const probe = await store.claimProvider("calendar-browser-scheduler");
       probe?.();
@@ -320,7 +316,7 @@ async function main(file, command, args) {
     } else state.control("running");
     const seen = new Set();
     const plans = (now) =>
-      state.work(watches(), now, operational).map((work) => ({
+      state.work(watches(), now).map((work) => ({
         ...work,
         ...(values.window
           ? {
@@ -332,6 +328,13 @@ async function main(file, command, args) {
       }));
     if (values.window && !plans(Date.now()).every((work) => work.request))
       throw new Error("The selected date and duration must match a planned window for each pilot watch.");
+    const advance = (work, repeat) => {
+      const dueAtMs = state.advance(work, Date.now(), repeat, operational);
+      if (dueAtMs)
+        console.log(
+          JSON.stringify({ event: "destination-sweep-finished", watchId: work.watch.id, cycle: work.cycle, dueAtMs }),
+        );
+    };
     let lastReportedMode;
     let attempted = 0;
     let providerFailures = 0;
@@ -378,7 +381,7 @@ async function main(file, command, args) {
         work.next,
         state.nextAt(),
         budgetUntil,
-        operational ? state.lastAttemptEnd() + limits.minimumGapMs : 0,
+        state.lastAttemptEnd() + limits.minimumGapMs,
         (timing.lastCheckedAtMs ?? 0) + work.watch.minIntervalMs,
       );
       if (next > now) {
@@ -387,10 +390,10 @@ async function main(file, command, args) {
         continue;
       }
       if (!work.request) {
-        state.advance(work, now, false, operational);
+        advance(work, false);
         continue;
       }
-      const interval = operational ? limits.minimumGapMs : gap;
+      const interval = limits.minimumGapMs;
       const id = state.begin(work, now, interval);
       attempted++;
       if (command === "once") seen.add(work.watch.id);
@@ -448,13 +451,11 @@ async function main(file, command, args) {
         break;
       }
       if (!values.window)
-        state.advance(
+        advance(
           work,
-          Date.now(),
           !["cached", "complete"].includes(result.status) &&
-            work.tried < 1 &&
+            work.tried < 2 &&
             !result.collection?.some((row) => ["provider-error", "unsupported-request"].includes(row.reason)),
-          operational,
         );
     }
   } finally {

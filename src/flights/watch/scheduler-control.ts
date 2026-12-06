@@ -3,15 +3,15 @@ import { z } from "zod";
 
 export const schedulerLimits = {
   minimumGapMs: 180_000,
+  minimumAllowedGapMs: 30_000,
   dailyAttempts: 24,
   maximumDailyAttempts: 480,
   heartbeatMaxAgeMs: 15_000,
-  routeSpacingHours: { high: 3, normal: 6, low: 12 },
   minimumRefreshDays: { high: 7, normal: 10, low: 14 },
 };
 export const monitoringLimitsSchema = z.object({
   dailyAttempts: z.number().int().min(1).max(schedulerLimits.maximumDailyAttempts),
-  minimumGapMs: z.number().int().multipleOf(1000).min(schedulerLimits.minimumGapMs).max(86_400_000),
+  minimumGapMs: z.number().int().multipleOf(1000).min(schedulerLimits.minimumAllowedGapMs).max(86_400_000),
   reuseRouteSessions: z.boolean(),
 });
 export type SchedulerMode = "stopped" | "paused" | "running";
@@ -31,6 +31,7 @@ export function initScheduler(db: DatabaseSync) {
       request TEXT NOT NULL, result TEXT
     );
     CREATE INDEX IF NOT EXISTS calendar_scheduler_attempt_time ON calendar_scheduler_attempts(started_ms);
+    CREATE INDEX IF NOT EXISTS calendar_scheduler_attempt_watch ON calendar_scheduler_attempts(watch_id, started_ms);
     CREATE TABLE IF NOT EXISTS calendar_scheduler_limits (
       id INTEGER PRIMARY KEY CHECK (id = 1), settings TEXT NOT NULL
     );
@@ -65,13 +66,13 @@ export function setMonitoringLimits(db: DatabaseSync, input: unknown) {
 
 const dayMs = 86_400_000;
 
-export function monitoringBudgetUntil(db: DatabaseSync, now: number, limit: number) {
+export function monitoringBudgetUntil(db: DatabaseSync, now: number, limit: number, watchId?: string) {
   const attempt = db
     .prepare(`
     SELECT started_ms FROM calendar_scheduler_attempts
-    WHERE started_ms > ? ORDER BY started_ms DESC, id DESC LIMIT 1 OFFSET ?
+    WHERE started_ms > ? ${watchId ? "AND watch_id = ?" : ""} ORDER BY started_ms DESC, id DESC LIMIT 1 OFFSET ?
   `)
-    .get(now - dayMs, limit - 1);
+    .get(now - dayMs, ...(watchId ? [watchId] : []), limit - 1);
   return attempt ? Number(attempt.started_ms) + dayMs : 0;
 }
 
@@ -144,7 +145,7 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
     .all();
   const upcoming = db
     .prepare(`
-    SELECT watch_id AS watchId, cursor AS windowsProcessed, due_ms AS dueAtMs, last_ms AS lastAtMs
+    SELECT watch_id AS watchId, cycle, cursor AS windowsProcessed, due_ms AS dueAtMs, last_ms AS lastAtMs, tried
     FROM calendar_scheduler_watches ORDER BY due_ms, watch_id
   `)
     .all();

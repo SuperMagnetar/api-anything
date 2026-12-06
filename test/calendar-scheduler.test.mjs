@@ -215,13 +215,15 @@ test("service attempts reserve a rolling day budget across interrupted runs", (t
     assert.equal(state.budgetUntil(start + 2000, 2), start + 86_400_000);
     assert.equal(state.budgetUntil(start + 86_400_000, 2), 0);
     state.advance(work, start, false, true);
-    assert.equal(state.work([watch], start + 1000, true)[0].next, start + 6 * 3_600_000);
+    const nextWindow = state.work([watch], start + 1000)[0];
+    assert.equal(nextWindow.next, start + 1000);
+    assert.equal(nextWindow.request.nights, 11);
   } finally {
     state.close();
   }
 });
 
-test("a small watch budget rotates to the next unsearched window after refresh", (t) => {
+test("a small watch budget resumes the same destination sweep after a rolling day", (t) => {
   const { file, watch } = setup(t, { maxCalendarSearches: 1 });
   const now = Date.parse("2027-02-01T12:00Z");
   const state = new SchedulerState(file);
@@ -231,9 +233,13 @@ test("a small watch budget rotates to the next unsearched window after refresh",
     state.advance(work, now, false);
     const exhausted = state.work([watch], now + 1)[0];
     assert.equal(exhausted.request, undefined);
-    state.advance(exhausted, now + 1, false);
+    assert.equal(exhausted.next, now + 86_400_000);
+    assert.equal(state.status().watches[0].due_ms, 0);
+    // A saved mid-sweep delay from the previous scheduler must not park this sweep.
+    state.db.prepare("UPDATE calendar_scheduler_watches SET due_ms=?").run(now + 7 * 86_400_000);
     const refreshed = state.work([watch], now + 86_400_002)[0];
     assert.equal(refreshed.request.nights, 11);
+    assert.equal(refreshed.cycle, "2027-02-01");
   } finally {
     state.close();
   }
@@ -291,6 +297,28 @@ test("raising the rolling window cap releases only the old budget hold", (t) => 
     assert.equal(state.nextAt(), 0);
     assert.equal(state.budgetUntil(now + 48000, 48), now + 86_400_000);
     assert.equal(state.budgetUntil(now + 48000, 49), 0);
+  } finally {
+    state.close();
+  }
+});
+
+test("operational refresh starts after the final window and a transient retry stays in the sweep", (t) => {
+  const { file, watch } = setup(t, { minNights: 10, maxNights: 10, bookingHorizonDays: 13 });
+  const now = Date.parse("2027-02-01T12:00Z");
+  const state = new SchedulerState(file);
+  try {
+    let item = state.work([watch], now)[0];
+    assert.equal(item.size, 1);
+    state.advance(item, now, true, true);
+    item = state.work([watch], now + 1)[0];
+    state.advance(item, now + 1, true, true);
+    const delayed = state.work([watch], now + 2)[0];
+    assert.equal(delayed.next, now + 1 + 86_400_000);
+    assert.equal(state.status().watches[0].due_ms, 0);
+    item = state.work([watch], delayed.next)[0];
+    assert.ok(item.request);
+    state.advance(item, delayed.next, false, true);
+    assert.equal(state.status().watches[0].due_ms, delayed.next + 10 * 86_400_000);
   } finally {
     state.close();
   }

@@ -331,7 +331,7 @@ function watchlist() {
       <div class="badges">${tag(watch.archived ? "archived" : watch.enabled ? "active" : "disabled")}${tag(`${watch.priority}-priority`)}</div><h2>${name(watch)}</h2>
       <p>${route(watch.discoveryAirport, watch.destination)} · ${watch.minNights}–${watch.maxNights} nights · ${watch.bookingHorizonDays}-day horizon</p>
       <p>${escape(watch.secondaryAirports.join(", ") || "No secondary airports")}${watch.alternativeDestinations.length ? ` · Alternatives ${escape(watch.alternativeDestinations.join(", "))}` : ""}</p>
-      <p>${escape(summarizeThreshold(watch.discoveryThresholds, watch.currency))} · ${watch.thresholdBasis === "person" ? "per person" : "whole party"} · Every ${watch.refreshDays}d</p>
+      <p>${escape(summarizeThreshold(watch.discoveryThresholds, watch.currency))} · ${watch.thresholdBasis === "person" ? "per person" : "whole party"} · Refresh ${Math.max(watch.refreshDays, state.demo ? 0 : (state.scheduler.limits.minimumRefreshDays?.[watch.priority] ?? 0))}d after a sweep</p>
       <div class="actions"><button data-watch="${escape(watch.id)}">Open</button><button data-edit="${escape(watch.id)}">Edit</button>
       <button data-enable="${escape(watch.id)}" data-enabled="${watch.enabled}">${watch.enabled ? "Disable" : "Enable"}</button>
       <button data-archive="${escape(watch.id)}" data-archived="${watch.archived}">${watch.archived ? "Restore" : "Archive"}</button></div>
@@ -389,18 +389,23 @@ function refreshEstimate(dailyAttempts, gapSeconds) {
   if (dailyAttempts < 1 || gapSeconds < 1 || !Number.isFinite(dailyAttempts + gapSeconds)) return "";
   const globalDays = Math.max(workload.attempts / dailyAttempts, ((workload.attempts - 1) * gapSeconds) / 86_400);
   const days = (value) => Math.ceil(value * 10) / 10;
-  return `About ${days(Math.max(globalDays, workload.routeFloorDays))} days or more for ${count(workload.attempts)} windows. Global limits alone require about ${days(globalDays)} days.`;
+  const initial = days(Math.max(globalDays, workload.watchBudgetFloorDays));
+  const refresh =
+    workload.shortestRefreshDays === workload.longestRefreshDays
+      ? workload.shortestRefreshDays
+      : `${workload.shortestRefreshDays}–${workload.longestRefreshDays}`;
+  return `Initial coverage: about ${initial} days or more for ${count(workload.attempts)} windows. Each destination becomes eligible for its next sweep ${refresh} days after completion. A repeat pass has the same workload at these limits.`;
 }
 
 function monitoringSettings() {
   const limits = state.scheduler.limits;
-  if (!state.scheduler.controls || !limits.maximumDailyAttempts) return "";
+  if (!state.scheduler.controls || !limits.minimumAllowedGapMs) return "";
   return panel(
     "Monitoring limits",
     "",
     `<form id="monitoring-limits">
     <label>Attempts per rolling day<input type="number" name="dailyAttempts" min="1" max="${limits.maximumDailyAttempts}" value="${limits.dailyAttempts}" required></label>
-    <label>Seconds between attempts<input type="number" name="gap" min="180" max="86400" value="${limits.minimumGapMs / 1000}" required></label>
+    <label>Seconds between attempts<input type="number" name="gap" min="${limits.minimumAllowedGapMs / 1000}" max="86400" value="${limits.minimumGapMs / 1000}" required></label>
     <label><input type="checkbox" name="reuse" ${limits.reuseRouteSessions ? "checked" : ""}> Reuse a compatible priced calendar tab</label>
     <p><output id="monitoring-estimate" aria-live="polite">${refreshEstimate(limits.dailyAttempts, limits.minimumGapMs / 1000)}</output>
     <small>Full booking horizons for enabled supported watches. Search time, retries, and cooldowns can extend this estimate.</small></p>

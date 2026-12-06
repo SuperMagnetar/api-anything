@@ -5,11 +5,10 @@ import {
   initScheduler,
   type SchedulerMode,
   schedulerControl,
-  schedulerLimits,
   schedulerStatus,
   setMonitoringLimits,
 } from "../src/flights/watch/scheduler-control.js";
-import { refreshWorkload, supported } from "../src/flights/watch/scheduler-plan.js";
+import { destinationSchedule, refreshWorkload, supported } from "../src/flights/watch/scheduler-plan.js";
 import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
 import { destinationPresets, destinationWatch, importCodes } from "./destinations.js";
@@ -142,8 +141,18 @@ export class DashboardState {
     const next = active.map((watch) => {
       const cursor = snapshot.upcoming.find((row) => row.watchId === watch.id);
       return Math.max(
-        Number(cursor?.dueAtMs ?? 0),
-        cursor ? Number(cursor.lastAtMs) + schedulerLimits.routeSpacingHours[watch.priority] * 3_600_000 : 0,
+        destinationSchedule(
+          this.#db,
+          watch,
+          this.clock(),
+          cursor && {
+            cycle: String(cursor.cycle),
+            cursor: Number(cursor.windowsProcessed),
+            dueMs: Number(cursor.dueAtMs),
+            lastMs: Number(cursor.lastAtMs),
+            tried: Number(cursor.tried),
+          },
+        ).next,
         (timing.lastCheckedAtMs ?? 0) + watch.minIntervalMs,
       );
     });
@@ -183,9 +192,26 @@ export class DashboardState {
       watches.find((row) => this.demo && row.id === "rome" && !row.archived && row.enabled) ??
       watches.find((row) => !row.archived && row.enabled);
     const costs = this.costs();
+    const scheduler = this.scheduler();
+    const progress = scheduler.upcoming.find((row) => row.watchId === watch?.id);
+    const nextSweepDate =
+      watch && this.demo
+        ? this.store.watches.nextSweepDate(watch, "synthetic")
+        : watch &&
+            supported(watch) &&
+            progress &&
+            destinationSchedule(this.#db, watch, now, {
+              cycle: String(progress.cycle),
+              cursor: Number(progress.windowsProcessed),
+              dueMs: Number(progress.dueAtMs),
+              lastMs: Number(progress.lastAtMs),
+              tried: Number(progress.tried),
+            }).completed
+          ? day(Number(progress.dueAtMs))
+          : null;
     return {
       demo: this.demo,
-      scheduler: this.scheduler(),
+      scheduler,
       now,
       today,
       from: from ?? watch?.departureDate ?? today,
@@ -194,7 +220,7 @@ export class DashboardState {
       costs,
       notifications: this.notifications(),
       workload: watch && !watch.archived && watch.enabled ? watchWorkload(watch, today) : null,
-      nextSweepDate: watch ? this.store.watches.nextSweepDate(watch, this.demo ? "synthetic" : "live") : null,
+      nextSweepDate,
       alerts: (this.demo ? watches : [])
         .flatMap((row) =>
           this.store.watches.alerts(row.id).map((alert) => ({

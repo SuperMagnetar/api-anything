@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { epochDay, isoDate } from "../src/flights/calendar/model.ts";
+import { isoDate } from "../src/flights/calendar/model.ts";
 import { flightRequestSchema } from "../src/flights/model.ts";
 import { meetsFareThreshold } from "../src/flights/thresholds.ts";
 import { watchComparisonRoutes, watchPriority, watchThresholds } from "../src/flights/watch/model.ts";
@@ -10,10 +10,9 @@ import {
   monitoringLastAttemptEnd,
   monitoringPacedUntil,
   schedulerControl,
-  schedulerLimits,
 } from "../src/flights/watch/scheduler-control.ts";
 
-import { supported, windows } from "../src/flights/watch/scheduler-plan.ts";
+import { destinationSchedule, supported, watchRefreshDays, windows } from "../src/flights/watch/scheduler-plan.ts";
 
 const dayMs = 86_400_000;
 export const provider = "google-flights-passive";
@@ -69,7 +68,7 @@ export class SchedulerState {
         })),
     };
   }
-  work(watches, now, operational = false) {
+  work(watches, now) {
     const inactive = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'airfare_dashboard_archived'").get()
       ? new Set(
           this.db
@@ -89,17 +88,24 @@ export class SchedulerState {
       .filter((watch) => supported(watch) && !inactive.has(watch.id))
       .map((watch) => {
         const old = state.get(watch.id);
-        const floor = schedulerLimits.routeSpacingHours[watch.priority] * 3_600_000;
-        const next = Math.max(old?.due_ms ?? 0, operational && old ? old.last_ms + floor : 0);
-        if (next > now) return { watch, next, last: old.last_ms };
-        const cycle = old?.due_ms ? day : (old?.cycle ?? day);
+        const { completed, next } = destinationSchedule(
+          this.db,
+          watch,
+          now,
+          old && {
+            cycle: old.cycle,
+            cursor: old.cursor,
+            dueMs: old.due_ms,
+            lastMs: old.last_ms,
+            tried: old.tried,
+          },
+        );
+        if (next > now) return { watch, next, last: old?.last_ms ?? 0 };
+        const cycle = completed ? day : (old?.cycle ?? day);
         const plan = windows(watch, cycle);
-        const cursor = (old?.cursor ?? 0) < plan.length ? Math.max(old?.cursor ?? 0, 0) : 0;
+        const cursor = completed ? 0 : Math.max(old?.cursor ?? 0, 0);
         const index = plan.findIndex((r, i) => i >= cursor && r.departure.through >= day);
-        const count = this.db
-          .prepare("SELECT COUNT(*) AS total FROM calendar_scheduler_attempts WHERE watch_id=? AND started_ms>=?")
-          .get(watch.id, epochDay(cycle) * dayMs).total;
-        const request = count < watch.maxCalendarSearches ? plan[index] : undefined;
+        const request = plan[index];
         if (request && request.departure.from < day) request.departure.from = day;
         return {
           watch,
@@ -107,26 +113,34 @@ export class SchedulerState {
           index,
           request,
           size: plan.length,
-          tried: index === cursor && !old?.due_ms ? (old?.tried ?? 0) : 0,
+          tried: index === cursor && !completed ? (old?.tried ?? 0) : 0,
+          inProgress: Boolean(old) && !completed,
+          firstSweep: !old,
           last: old?.last_ms ?? 0,
           next: now,
         };
       })
       .sort(
         (a, b) =>
-          a.next - b.next || watchPriority[a.watch.priority] - watchPriority[b.watch.priority] || a.last - b.last,
+          a.next - b.next ||
+          Number(Boolean(b.inProgress)) - Number(Boolean(a.inProgress)) ||
+          Number(Boolean(b.firstSweep)) - Number(Boolean(a.firstSweep)) ||
+          watchPriority[a.watch.priority] - watchPriority[b.watch.priority] ||
+          a.last - b.last,
       );
   }
   advance(work, now, repeat, operational = false) {
     const cursor = repeat || !work.request ? work.index : work.index + 1;
-    const minimumRefresh = operational ? schedulerLimits.minimumRefreshDays[work.watch.priority] : 0;
     const due =
-      !work.request || cursor >= work.size ? now + Math.max(work.watch.refreshDays, minimumRefresh) * dayMs : 0;
+      !work.request || cursor >= work.size
+        ? now + (operational ? watchRefreshDays(work.watch) : work.watch.refreshDays) * dayMs
+        : 0;
     this.db
       .prepare(`INSERT INTO calendar_scheduler_watches VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(watch_id) DO UPDATE SET cycle=excluded.cycle, cursor=excluded.cursor, tried=excluded.tried,
       due_ms=excluded.due_ms, last_ms=excluded.last_ms`)
       .run(work.watch.id, work.cycle, cursor, repeat ? work.tried + 1 : 0, due, now);
+    return due;
   }
   begin(work, now, gap = 0) {
     this.db.exec("BEGIN IMMEDIATE");
