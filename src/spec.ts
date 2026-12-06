@@ -137,6 +137,16 @@ export const HtmlRecipeSchema = z.object({
 
 export const ResponseSchema = z.object({
   format: z.enum(["json", "html", "embedded"]).default("json"),
+  calendar: z
+    .discriminatedUnion("source", [
+      z.object({ source: z.literal("synthetic"), maxDates: z.number().int().min(1).max(62).default(62) }),
+      z.object({
+        source: z.literal("captured"),
+        maxDates: z.number().int().min(1).max(62).default(62),
+        observedAtMs: z.number().int().nonnegative().max(8_640_000_000_000_000),
+      }),
+    ])
+    .optional(),
   contentType: z.string().optional(),
   xssiPrefix: z.string().optional(),
   extract: z.string().optional(),

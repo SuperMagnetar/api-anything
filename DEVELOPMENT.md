@@ -608,3 +608,151 @@ database reopen:
 ```sh
 xvfb-run -a node --import tsx --test test/manual-calendar.test.ts test/calendar-flights.test.ts test/calendar-watch.test.ts test/flight-dashboard.test.ts test/flights.test.ts test/flight-orchestration.test.ts
 ```
+
+#### OKC–ZQN preflight
+
+The newest local HAR adds seven OKC–DGO round-trip calendar responses. The offline
+parser recognized six complete responses and one partial response. The 12-night
+April 1–May 31, 2027 request yielded 61 priced departure dates. A separate 10-night
+request yielded 62, so the dashboard's 61-date cap is a local limit rather than an
+established upstream maximum. The other two captures cover Auckland. None of the three
+establishes coverage for Queenstown. The DGO capture carried a USD locale marker.
+
+The proposed Queenstown pilot is one fixed-duration window with these inputs:
+
+| Input | Value |
+| --- | --- |
+| Origin and destination | OKC and ZQN, airport codes |
+| Departure window | April 1 through May 31, 2027, inclusive |
+| Duration | 12 nights |
+| Party, cabin and currency | One adult, economy, USD |
+
+The planner was checked offline and generates exactly one 61-date request for those
+inputs. Return dates span April 13 through June 12. The first and last departures
+can move if the pilot is run later. Always attest the actual window observed in the
+capture.
+
+The available no-cost pilot is a human-run Google Flights search in a fresh, signed-out
+browser profile followed by local HAR import. Export a sanitized capture if supported
+by the browser and keep the file private. There is no need to export a browser cookie
+jar or import an everyday browser session into API Anything. Stop on a challenge,
+sign-in requirement, or rate limit. Do not retry in a fresh session to circumvent a
+restriction. If the UI emits several requests, evaluate the first matching OKC–ZQN
+12-night window on its own and report its actual coverage.
+
+Run `node examples/calendar-har.mjs <local-capture.har>` to list matching entries and
+their response status. Create a manifest with the actual matching entry number and the
+request below. If the UI used a different window, record the captured dates instead.
+
+```json
+{
+  "origin": "OKC",
+  "destination": "ZQN",
+  "adults": 1,
+  "cabin": "economy",
+  "currency": "USD",
+  "mode": "fixed-duration",
+  "nights": 12,
+  "departure": { "from": "2027-04-01", "through": "2027-05-31" }
+}
+```
+
+Pass the manifest as the second argument to the HAR utility. Confirm the captured
+airport pair, passenger count, economy setting, USD setting, fixed duration and date
+range before attributing any prices to the watch. Record actual priced-date coverage and
+whether the stream was complete or partial. Keep any resulting observation tagged
+`captured`. This verifies a free, manually sourced calendar observation and the
+offline Fare Atlas data path. Automated native Google acquisition still requires a
+permitted, supported integration path. The installed browser-tier `roundtrip-all`
+operation searches exact dates, and the bundled `priceCalendar` operation is one-way.
+
+### Native `roundtrip-calendar` operation
+
+API Anything can now decode a round-trip calendar directly inside an installed read
+operation. A private site spec opts in through `response.calendar` with
+`source: "synthetic"` or `source: "captured"`. Captured fixtures carry their original
+`observedAtMs` in the spec. The standard operation registry, `call` command, REST
+`/v1/call` route and MCP `call_operation` all use this path. The existing one-way
+`priceCalendar`, exact-date round trips and the authorized-service adapter keep their
+existing recipes and entry points.
+
+The recipe currently works with a private read-only HTTP fixture on a literal loopback
+address. It uses the normal tier-1 pipeline and limits the call to a single send.
+The operation carries no session cookies or credentials and cannot follow redirects,
+escalate to a browser, heal, or override a cooldown. Shared publication and non-loopback
+execution are refused. The read is bounded by the existing transport and parser limits.
+
+#### Arguments
+
+| Argument | Type and requirement |
+| --- | --- |
+| `origin`, `destination` | Required distinct three-letter airport codes |
+| `adults` | Required integer from 1 through 9 |
+| `cabin` | Required enum `economy`, `premium-economy`, `business`, `first` |
+| `currency` | Required ISO 4217 currency supported by the runtime |
+| `mode` | Required enum `fixed-duration` or `flexible-return` |
+| `departureFrom` | Required ISO date. It starts the departure window in fixed-duration mode and selects the departure in flexible-return mode |
+| `departureThrough` | Required inclusive end date in fixed-duration mode. In flexible-return mode omit it or repeat the selected departure |
+| `nights` | Required integer from 1 through 365 in fixed-duration mode. Omit for flexible returns |
+| `returnFrom`, `returnThrough` | Required inclusive ISO dates in flexible-return mode. Omit for fixed duration |
+
+The decoder validates the active date window by actual inclusive dates. The operation's
+`response.calendar.maxDates` can limit it further. Its default and maximum are both 62,
+covering two adjacent full months at their longest; a February–March window varies
+with the year. The existing Fare Atlas planner still uses its 61-date limit.
+These are client limits. Fixture support for several party sizes, currencies and
+cabins does not establish that an upstream provider prices them in the same way.
+
+Each priced observation contains `departureDate`, `returnDate`, `nights`, `priceMinor`,
+`currency`, `adults`, `source`, `observedAtMs`, and `coverageStatus`. Dates with an
+explicit unavailable fare count as covered. The response separately counts priced,
+unavailable and missing dates. Missing dates or an incomplete stream produce partial
+coverage. The parser reads all frames, keeps the cheapest valid duplicate date pair
+and retains usable prices from partial responses. Access and rate failures take
+precedence over prices and use the core cooldown handling.
+
+#### Offline CLI, REST and MCP
+
+In a shell, allocate a fresh private runtime directory:
+
+```sh
+export API_ANYTHING_HOME="$(mktemp -d)"
+node --import tsx examples/roundtrip-calendar.mjs &
+```
+
+After the fixture prints `Local calendar fixtures ready.`, run the CLI in the same shell.
+
+```sh
+npm run cli -- ops calendar-synthetic
+npm run cli -- call calendar-synthetic roundtrip-calendar \
+  origin=OKC destination=ZQN mode=fixed-duration \
+  departureFrom=2027-04-01 departureThrough=2027-05-31 nights=12 \
+  adults=1 cabin=economy currency=USD
+```
+
+For REST, start a separate local instance with the same
+`API_ANYTHING_HOME` using `npm run cli -- serve --port 8791`. Use its bearer token:
+
+```sh
+curl -sS http://127.0.0.1:8791/v1/call/calendar-synthetic/roundtrip-calendar \
+  -H "Authorization: Bearer $(cat "$API_ANYTHING_HOME/serve-token")" \
+  -H 'Content-Type: application/json' \
+  -d '{"args":{"origin":"OKC","destination":"ZQN","mode":"fixed-duration","departureFrom":"2027-04-01","departureThrough":"2027-05-31","nights":12,"adults":1,"cabin":"economy","currency":"USD"}}'
+```
+
+MCP uses `call_operation` with `site: "calendar-synthetic"`, `op: "roundtrip-calendar"`
+and the same `args`. For the real captured control, change the site to
+`calendar-captured` and destination to `DGO`. The ZQN fixture represents 61 dates
+with 60 synthetic prices and one explicitly unavailable fare. The DGO fixture contains
+61 prices from one actual capture. Its committed file contains only the observation
+timestamp and date/price tuples. It contains no raw HAR, request metadata, headers,
+cookies, credentials or session tokens.
+
+#### Remaining live dependency
+
+The native decode path is ready for these offline fixtures. Live Google execution
+remains disabled. The HARs validate transport framing and the DGO and AKL pricing
+examples. They do not authorize replay of the internal endpoint or establish ZQN
+coverage. Live execution needs a supported, permitted source and a separately
+validated read-only transport that honors its access rules, pricing semantics and
+cooldowns. No live request or scheduled monitoring was enabled for this work.

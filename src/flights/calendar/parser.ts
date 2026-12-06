@@ -30,6 +30,7 @@ export function parseCalendarResponse(
     truncated = false,
     rpcId,
     minorUnitsPerMajor,
+    onDate,
   }: {
     status: number;
     body: string;
@@ -37,6 +38,7 @@ export function parseCalendarResponse(
     truncated?: boolean;
     rpcId?: string;
     minorUnitsPerMajor?: number;
+    onDate?: (date: string) => void;
   },
 ): CalendarResponse {
   const request = calendarRequestSchema.parse(input);
@@ -115,7 +117,10 @@ export function parseCalendarResponse(
           indicativeFareMinor: Math.round(price * scale),
         });
         if (!quote.success || !quoteWithin(request, quote.data)) partial = true;
-        else if (hasFare) quotes.push(quote.data);
+        else {
+          onDate?.(request.mode === "fixed-duration" ? quote.data.departureDate : quote.data.returnDate);
+          if (hasFare) quotes.push(quote.data);
+        }
       }
     }
     return undefined;

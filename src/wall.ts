@@ -15,6 +15,7 @@ import type { Operation, Site } from "./spec.js";
  * holding a cookie or session ref), and the seeded POST reads need theirs (airbnb search).
  */
 export function bareCall(site: Pick<Site, "shared">, op: Operation): boolean {
+  if (op.response.calendar) return true;
   // An unreviewed candidate is a public read by the registry's rules, so it needs no session; and a
   // GET can do harm with the user's cookies too (a one-click account action), whoever pulled it.
   if (site.shared && op.version?.status === "candidate") return true;

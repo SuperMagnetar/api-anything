@@ -875,6 +875,7 @@ export function vetShared(site: Site, notes?: string): Vetted {
   const allowed = new Set<string>();
   // `at` says whose problem it is; `path` is where the op sits in the spec, for the secret scan
   const vetOp = (op: Operation, at: (what: string) => string, path: string) => {
+    if (op.response.calendar) errors.push(at("round-trip calendar fixtures are local-only"));
     if (!NAME.test(op.name))
       errors.push(
         path.endsWith(".read")

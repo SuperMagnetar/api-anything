@@ -170,6 +170,35 @@ export function callResultSchema(dataSchema?: JsonSchema): JsonSchema {
 export function opDataSchema(op: Pick<Operation, "response" | "readOnly">): JsonSchema {
   if (!op.readOnly) return {};
   const r = op.response;
+  if (r.calendar) {
+    const state = oneOf(["complete", "partial"]);
+    const metadata = { source: oneOf([r.calendar.source]), observedAtMs: num };
+    return object({
+      ...metadata,
+      request: anyObject,
+      coverage: object({
+        status: state,
+        requestedDates: num,
+        coveredDates: num,
+        pricedDates: num,
+        unavailableDates: num,
+        missingDates: num,
+      }),
+      observations: {
+        type: "array",
+        items: object({
+          ...metadata,
+          departureDate: str,
+          returnDate: str,
+          nights: num,
+          priceMinor: num,
+          currency: str,
+          adults: num,
+          coverageStatus: state,
+        }),
+      },
+    });
+  }
   const htmlItems = r.format === "html" && !!r.html && !r.extract;
   const list = htmlItems || (!!r.extract && hasWildcard(r.extract));
   const names = returnedFields(r);

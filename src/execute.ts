@@ -19,6 +19,7 @@ import { type Class, judge, signedInRead } from "./classify.js";
 import { asText, fillTemplate, templateRefs } from "./codec.js";
 import { DEADLINE, DeadlineExceeded, within } from "./deadline.js";
 import { getPath, MAX_PAGE_ELEMENTS } from "./extract.js";
+import { calendarFixtureTarget, calendarOperationRequest, judgeCalendar } from "./flights/calendar/operation.js";
 import {
   type Attempt,
   challengePage,
@@ -312,6 +313,7 @@ const holdsSessionValue = (op: Operation) =>
 const notRun = (a?: Attempt) => a?.status !== undefined && NOT_EXECUTED.has(a.status) && !a.redirected && a.tier !== 3;
 
 interface Ctx {
+  calendar?: ReturnType<typeof calendarOperationRequest>;
   site: string;
   args: Record<string, unknown>;
   opts: CallOptions;
@@ -744,6 +746,8 @@ const captured = (c: Pick<Ctx, "seen" | "seenValues">) => [
  * sent on the next hop, then rotated again), with the snippet's cut end treated as cut.
  */
 async function attempt(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
+  if (op.response.calendar && (!ctx.calendar || tier !== 1))
+    return { tier, class: "blocked", reason: "Calendar fixtures require a direct local read.", unsent: true };
   const before = sessionOrNone(ctx.site);
   const a = await tryTier(ctx, op, tier);
   ctx.log.push(a);
@@ -919,7 +923,13 @@ async function tryTier(ctx: Ctx, op: Operation, tier: Tier): Promise<Attempt> {
       };
       r = await viaPage(await derive(op, viaPage));
     }
-    const j = within(() => judge(op, r), DEADLINE.read);
+    const j = within(
+      () =>
+        ctx.calendar && op.response.calendar
+          ? judgeCalendar(ctx.calendar, op.response.calendar, r, Date.now())
+          : judge(op, r),
+      DEADLINE.read,
+    );
     return pageTooLarge(op, { tier, status: r.status, ...(r.redirected ? { redirected: true } : {}), ...j });
   } catch (thrown) {
     // nothing was sent: the call ends with the budget's answer (`run`)
@@ -1464,7 +1474,10 @@ function coolAfter(site: string, op: Operation, r: Result, log: Attempt[]): void
   if (r.class === "rate") {
     const ms = r.retryAfterMs ?? RATE_COOL_MS;
     if (ms > 0) coolDown(site, { class: "rate", reason: r.reason ?? last.reason }, ms);
-  } else if (r.class === "blocked" && (last.status === 451 || last.tier === (op.readOnly ? 3 : 2)))
+  } else if (
+    r.class === "blocked" &&
+    (last.status === 451 || op.response.calendar || last.tier === (op.readOnly ? 3 : 2))
+  )
     coolDown(
       site,
       {
@@ -1647,6 +1660,37 @@ async function run(
   how: { theirs: boolean; source?: Resolved["source"]; proof?: boolean },
   t0 = Date.now(),
 ): Promise<CallResult> {
+  let calendar: Ctx["calendar"];
+  if (op.response.calendar) {
+    const target = calendarFixtureTarget(op);
+    if (!target || how.theirs || how.source !== "user")
+      return {
+        ok: false,
+        class: "blocked",
+        reason: "Round-trip calendar execution is restricted to private loopback fixtures.",
+        ms: Date.now() - t0,
+      };
+    try {
+      calendar = calendarOperationRequest(withDefaults(op, args), op.response.calendar);
+    } catch (error) {
+      return { ok: false, class: "input", reason: (error as Error).message, ms: Date.now() - t0 };
+    }
+    const fetch = opts.fetchImpl ?? globalThis.fetch;
+    let sent = false;
+    opts = {
+      ...opts,
+      callOnly: true,
+      maxTier: 1,
+      ignoreCoolDown: false,
+      fetchImpl: (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (sent || url.origin !== target.origin || url.pathname !== target.pathname || url.username || url.password)
+          throw Error("Calendar fixture redirect refused.");
+        sent = true;
+        return fetch(input, { ...init, redirect: "manual" });
+      },
+    };
+  }
   if (opts.callOnly) {
     const asked = opts.minIntervalMs ?? 0;
     opts = { ...opts, minIntervalMs: Math.max(CALL_ONLY_INTERVAL_MS, Number.isFinite(asked) ? asked : 0) };
@@ -1922,6 +1966,7 @@ async function run(
     }
   };
   const ctx: Ctx = {
+    calendar,
     site: siteName,
     args,
     opts,
@@ -1992,7 +2037,7 @@ async function run(
       const fail = (x = a, reason = a.note ? `${a.reason}; ${a.note}` : a.reason): Promise<CallResult> =>
         failed(x, tier, reason);
       // Approval covers this transport and session, not a retry in another profile or with refreshed cookies.
-      if (write && (opts.callOnly || !notRun(a))) return fail();
+      if (calendar || (write && (opts.callOnly || !notRun(a)))) return fail();
       // A rate limit or a 451 is the site's answer to this client and network, and `input` the args':
       // another tier meets the same. Anything else may be the remembered tier's own (a lapsed profile).
       if (hinted === tier && a.class !== "rate" && a.class !== "input" && a.status !== 451) {
