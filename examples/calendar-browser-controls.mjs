@@ -1,4 +1,4 @@
-import { epochDay } from "../src/flights/calendar/model.ts";
+import { epochDay, isoDate, MAX_PASSIVE_CALENDAR_DAYS } from "../src/flights/calendar/model.ts";
 
 const timeout = 2500;
 const click = (locator) => locator.click({ timeout });
@@ -26,8 +26,29 @@ async function airport(page, label, code, check, phase) {
     .filter({ visible: true })
     .first();
   phase("select airport suggestion");
-  await click(option);
+  try {
+    await click(option);
+  } catch (error) {
+    check();
+    const inspected = await page.evaluate((expected) => {
+      const active = document.activeElement;
+      const visible = (el) => el.getClientRects().length > 0 && el.checkVisibility();
+      const options = [...document.querySelectorAll('[role="option"],[role="menuitem"],[role="listbox"] li')].filter(
+        visible,
+      );
+      return {
+        focusedEditor: active?.tagName === "INPUT",
+        inputMatches: active?.value?.toUpperCase() === expected,
+        suggestions: options.length,
+        codeInSuggestions: options.some((el) =>
+          new RegExp(`\\b${expected}\\b`).test(`${el.getAttribute("aria-label") ?? ""} ${el.textContent}`),
+        ),
+      };
+    }, code);
+    throw new Error(`Airport suggestions unavailable (${JSON.stringify(inspected)}).`, { cause: error });
+  }
   check();
+  await page.locator(`input[aria-label^="${label}"][aria-label$=" ${code}"]:visible`).first().waitFor({ timeout });
 }
 
 async function ensureOption(page, current, menu, item, check) {
@@ -36,19 +57,24 @@ async function ensureOption(page, current, menu, item, check) {
       .getByRole("button", { name, exact: true })
       .or(page.getByRole("combobox", { name, exact: true }))
       .filter({ visible: true });
-  if (await control(current).count()) return;
-  await click(control(menu).first());
+  const selected = control(current).or(page.locator(`[aria-label="${current}"]:visible`));
+  const available = control(menu);
+  await selected.or(available).first().waitFor({ timeout: 5000 });
+  if (await selected.count()) return;
+  await click(available.first());
   check();
   await click(page.getByRole("option", { name: item, exact: true }).filter({ visible: true }).first());
   check();
 }
 
 async function party(page, check) {
-  const one = page.getByRole("button", { name: "1 passenger", exact: true }).filter({ visible: true });
+  const one = page.getByRole("button", { name: /\b1 (?:passenger|traveler|adult)\b/i }).filter({ visible: true });
   if (await one.count()) return;
+  const single = page.getByRole("button").filter({ hasText: /^\s*1\s*$/, visible: true });
+  if ((await single.count()) === 1) return;
   await click(
     page
-      .getByRole("button", { name: /^\d+ passengers?$/ })
+      .getByRole("button", { name: /\b\d+ (?:passengers?|travelers?|adults?)\b/i })
       .filter({ visible: true })
       .first(),
   );
@@ -71,11 +97,13 @@ async function party(page, check) {
     }
   }
   await click(page.getByRole("button", { name: "Done", exact: true }).filter({ visible: true }).last());
-  if (!(await one.count())) throw new Error("Passenger setting could not be verified.");
+  if (!(await one.count()) && (await single.count()) !== 1) throw new Error("Passenger setting could not be verified.");
 }
 
+const durationLabel = (page) => page.getByText(/^\d+ (?:day|night) trips?$/, { exact: true }).filter({ visible: true });
+
 async function setDuration(page, nights, check) {
-  const label = page.getByText(/^\d+ day trips$/, { exact: true }).filter({ visible: true });
+  const label = durationLabel(page);
   for (let i = 0; i < 15; i++) {
     const current = Number((await label.innerText({ timeout })).match(/^\d+/)?.[0]);
     if (current === nights) return;
@@ -84,7 +112,9 @@ async function setDuration(page, nights, check) {
       throw new Error("Unrecognized trip length controls.");
     check();
     await click(current > nights ? buttons.first() : buttons.last());
-    await page.getByText(`${current + (current > nights ? -1 : 1)} day trips`, { exact: true }).waitFor({ timeout });
+    await page
+      .getByText(new RegExp(`^${current + (current > nights ? -1 : 1)} (?:day|night) trips?$`))
+      .waitFor({ timeout });
   }
   throw new Error("Trip length adjustment budget exhausted.");
 }
@@ -128,15 +158,50 @@ export async function configureCalendar(page, request, check, ready, phase = () 
   phase("currency");
   await ensureOption(page, "Currency USD", /^Currency /, "USD", check);
   check();
-  phase("calendar picker");
-  await click(page.locator('input[aria-label="Departure"]:visible').first());
-  phase("trip duration");
-  await setDuration(page, request.nights, check);
-  phase("calendar navigation");
   const target = month(request.departure.from);
   const last = month(request.departure.through);
-  if (last - target > 1 || epochDay(request.departure.through) - epochDay(request.departure.from) >= 62)
+  if (
+    last - target > 1 ||
+    epochDay(request.departure.through) - epochDay(request.departure.from) >= MAX_PASSIVE_CALENDAR_DAYS
+  )
     throw new Error("Select one window spanning at most two adjacent months.");
+  const departureInput = page.locator('input[aria-label="Departure"]:visible').first();
+  phase("calendar picker");
+  await click(departureInput);
+  phase("trip duration");
+  const duration = durationLabel(page).first();
+  const populated = await duration.waitFor({ timeout: 5500 }).then(
+    () => true,
+    () => false,
+  );
+  check();
+  if (!populated && !ready()) {
+    phase("set departure and return dates");
+    const returning = isoDate(epochDay(request.departure.from) + request.nights);
+    for (const date of [request.departure.from, returning]) {
+      await moveCalendar(page, month(date), check, ready);
+      if (ready()) return;
+      const day = page.locator(`[role="gridcell"][data-iso="${date}"][aria-hidden="false"]`).first();
+      await click(day);
+      check();
+    }
+    if (ready()) return;
+    if (!(await duration.isVisible()) && !(await displayedMonth(page))) await click(departureInput);
+    phase("priced calendar readiness");
+    const priced = await duration.waitFor({ timeout: 4500 }).then(
+      () => true,
+      () => false,
+    );
+    check();
+    if (!priced && !ready()) throw new Error("The landing-page date picker did not expose a priced calendar.");
+  }
+  if (ready()) return;
+  await setDuration(page, request.nights, check);
+  phase("calendar navigation");
+  await moveCalendar(page, target, check, ready);
+}
+
+async function moveCalendar(page, target, check, ready) {
   let prior;
   for (let i = 0; i < 14; i++) {
     check();

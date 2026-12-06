@@ -10,9 +10,27 @@ import { calendarRequestFromForm } from "./passive-calendar.mjs";
 const host = "https://www.google.com";
 const landing = "/travel/flights";
 const rpc = "/_/FlightsFrontendUi/data/travel.frontend.flights.FlightsFrontendService/";
+const airportBatch = "/_/FlightsFrontendUi/data/batchexecute";
+const airportRpc = "H028ib";
 const provider = "google-flights-passive";
 const assetOrigins = [host, "https://www.gstatic.com", "https://fonts.googleapis.com", "https://fonts.gstatic.com"];
 const landingRedirectParameters = { hl: "en", gl: "US", curr: "USD" };
+
+function requestSummary(url, method, type) {
+  const hostname = url?.hostname ?? "";
+  const google = /^(?:[a-z0-9-]+\.)*(?:google|gstatic|googleapis)\.com$/.test(hostname);
+  const operation = url?.pathname.split("/").at(-1) ?? "";
+  const batch = operation === "batchexecute" && /^\/_\/[A-Za-z]+\/data\/batchexecute$/.test(url.pathname);
+  const ids = batch ? url.searchParams.get("rpcids") : undefined;
+  return {
+    host: google ? hostname : "other",
+    kind: type,
+    method,
+    operation: /^(?:Get[A-Za-z]{1,60}|batchexecute|gen_204)$/.test(operation) ? operation : undefined,
+    rpcPath: batch ? url.pathname : undefined,
+    rpcIds: ids && /^[A-Za-z0-9,]{1,70}$/.test(ids) ? ids : undefined,
+  };
+}
 
 function landingRequest(url) {
   return (
@@ -97,11 +115,42 @@ export function matchesCalendar(input, selected) {
   );
 }
 
+export function isAirportLookup(url, method, form, phase) {
+  if (
+    url.origin !== host ||
+    url.pathname !== airportBatch ||
+    method !== "POST" ||
+    !/^(?:origin|destination): (?:enter airport code|select airport suggestion)$/.test(phase) ||
+    url.searchParams.getAll("rpcids").length !== 1 ||
+    url.searchParams.get("rpcids") !== airportRpc ||
+    typeof form !== "string" ||
+    form.length > 16_384
+  )
+    return false;
+  try {
+    const raw = new URLSearchParams(form).getAll("f.req");
+    if (raw.length !== 1) return false;
+    const batch = JSON.parse(raw[0]);
+    return (
+      Array.isArray(batch) &&
+      batch.length === 1 &&
+      Array.isArray(batch[0]) &&
+      batch[0].length === 1 &&
+      Array.isArray(batch[0][0]) &&
+      batch[0][0][0] === airportRpc &&
+      typeof batch[0][0][1] === "string"
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function run(file, watchId, from, through, nights) {
   if (!file || !statSync(file).isFile()) throw new Error("Select an existing Fare Atlas database.");
   const store = new FlightStore(file);
   let browser;
   let cdp;
+  let page;
   let stop;
   let sent = 0;
   let auxiliary = 0;
@@ -110,6 +159,10 @@ async function run(file, watchId, from, through, nights) {
   let job;
   let phase = "preflight";
   let release;
+  const trace = process.env.API_ANYTHING_CALENDAR_DRIVER_TRACE === "1";
+  const report = (entry) => {
+    if (trace) console.error(JSON.stringify(entry));
+  };
   try {
     release = await store.claimProvider(provider);
     if (!release) throw new Error("Another browser discovery is in progress.");
@@ -136,7 +189,7 @@ async function run(file, watchId, from, through, nights) {
       throw new Error("Landing or calendar request did not pass the access instructions.");
     browser = await chromium.connectOverCDP(await attachEndpoint(), { noDefaults: true, timeout: 5000 });
     const pages = browser.contexts().flatMap((entry) => entry.pages());
-    const [page] = pages;
+    [page] = pages;
     if (pages.length !== 1 || page.url() !== "about:blank")
       throw new Error("Start a fresh dedicated Chromium tab at about:blank.");
     job = store.watches.queuePassiveWindow(watchId, selected, provider, now);
@@ -151,12 +204,21 @@ async function run(file, watchId, from, through, nights) {
     };
     page.on("response", (response) => {
       if ([401, 403, 429, 451, 503].includes(response.status())) stop = `Stopped on HTTP ${response.status()}.`;
+      const request = response.request();
+      if (request.isNavigationRequest() || ["xhr", "fetch"].includes(request.resourceType()))
+        report({
+          event: "response",
+          status: response.status(),
+          ...requestSummary(URL.parse(response.url()), request.method(), request.resourceType()),
+        });
     });
     cdp.on("Fetch.requestPaused", (event) => {
       void (async () => {
         const requestId = event.requestId;
         const fail = () => cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
         const url = URL.parse(event.request.url);
+        const meta = requestSummary(url, event.request.method, event.resourceType);
+        const decision = (allowed, reason) => report({ event: "request", phase, allowed, reason, ...meta });
         const document = event.resourceType === "Document";
         const topLevel = document && event.frameId === mainFrame;
         if (document && !topLevel) {
@@ -165,11 +227,13 @@ async function run(file, watchId, from, through, nights) {
             (url?.origin === host && url.pathname.startsWith("/sorry/"))
           )
             stop = refusedNavigation(url);
+          decision(false, "subframe");
           await fail();
           return;
         }
         if (!url || !allowed(url) || (event.redirectedRequestId && !document)) {
           if (topLevel) stop = refusedNavigation(url);
+          decision(false, !url || !allowed(url) ? "policy-or-origin" : "redirect");
           await fail();
           return;
         }
@@ -191,7 +255,7 @@ async function run(file, watchId, from, through, nights) {
             epochDay(request.departure.from) >= today &&
             epochDay(request.departure.through) + request.nights <= today + watch.bookingHorizonDays;
           if (admit) sent++;
-        } else if (!stop && google && url.pathname === `${rpc}GetLocationAutocomplete` && method === "POST") {
+        } else if (!stop && isAirportLookup(url, method, event.request.postData, phase)) {
           admit = auxiliary < 6;
           if (admit) auxiliary++;
         } else if (
@@ -207,6 +271,7 @@ async function run(file, watchId, from, through, nights) {
             ? `Unsupported supporting Flights operation: ${operation}.`
             : "Unrecognized supporting Flights RPC.";
         }
+        decision(admit, admit ? undefined : "workflow-or-budget");
         await (admit ? cdp.send("Fetch.continueRequest", { requestId }) : fail());
       })().catch(() => {
         stop = "Request guard failed.";
@@ -252,6 +317,49 @@ async function run(file, watchId, from, through, nights) {
       outcome: stop ?? jobState()?.outcome,
     };
   } catch (error) {
+    if (trace && page) {
+      const calendar = await page
+        .evaluate(() => ({
+          dateCells: document.querySelectorAll('[role="gridcell"][data-iso][aria-hidden="false"]').length,
+          durationHint: document.body.innerText.match(/\b\d{1,2} (?:day|night) trips?\b/i)?.[0],
+          priceHint: /Showing prices in [A-Z]{3}/.test(document.body.innerText),
+          searchVisible: [...document.querySelectorAll("button")].some(
+            (button) =>
+              button.textContent.trim() === "Search" && button.checkVisibility() && button.getClientRects().length,
+          ),
+        }))
+        .catch(() => undefined);
+      const controls = await page
+        .evaluate(() =>
+          [...document.querySelectorAll("button,[role=button],[role=combobox]")]
+            .filter((el) => el.checkVisibility() && el.getClientRects().length)
+            .map((el) => ({
+              role: el.getAttribute("role") ?? el.tagName.toLowerCase(),
+              label: (el.getAttribute("aria-label") ?? el.textContent).trim(),
+              text: el.textContent.trim(),
+            }))
+            .filter(({ label, text }) =>
+              [label, text].some((value) =>
+                /^(?:\d+ (?:passengers?|adults?)|passengers?|adults?|\d+|economy|round trip|currency [A-Z]{3})$/i.test(
+                  value,
+                ),
+              ),
+            )
+            .slice(0, 30)
+            .map(({ role, label, text }) => ({
+              role,
+              label:
+                /^(?:\d+ (?:passengers?|adults?)|passengers?|adults?|\d+|economy|round trip|currency [A-Z]{3})$/i.test(
+                  label,
+                )
+                  ? label
+                  : undefined,
+              text: /^\d+$/.test(text) ? text : undefined,
+            })),
+        )
+        .catch(() => undefined);
+      report({ event: "displayed settings", phase, controls, calendar });
+    }
     return {
       jobId: job?.jobId,
       sent,

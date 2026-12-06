@@ -1146,3 +1146,39 @@ flow or the expected controls were unavailable. No new price rows were
 stored. Job 58 remains queued. This is a bounded driver with verified local
 interactions. Independent live route setup and a live Munich result remain
 unverified. No scheduled worker was enabled.
+
+#### Live airport lookup diagnosis
+
+Set `API_ANYTHING_CALENDAR_DRIVER_TRACE=1` for sanitized guard decisions
+and control diagnostics. The origin editor retained focus and contained
+OKC, with zero rendered suggestions under the old guard. Chromium emitted
+three same-origin POSTs to `/_/FlightsFrontendUi/data/batchexecute` for
+RPC ID `H028ib` while entering the code. The guard refused all three
+because it expected a dedicated autocomplete endpoint. The endpoint passed
+the current machine-readable path rules. The driver now admits this exact
+browser-generated lookup only during the origin or destination editing
+phases, verifies that the form contains one matching invocation, and caps
+airport lookups at six independently of the one-calendar-POST budget.
+Mixed batches, unrecognized operations and disallowed navigations remain
+blocked. Neither URLs with query values nor raw request or response bodies
+are logged.
+
+The next live OKC–ZQN run received HTTP 200 for all six airport lookups.
+Chromium rendered the suggestions and selected both airports; subsequent
+runs verified the airport codes on the collapsed controls. The driver
+also handles the live one-passenger button's numeric display, recognizes
+the USD setting by its visible label, and waits for the controls to reach
+the expected state before interacting with them.
+
+The remaining live blocker is pricing readiness on the guarded landing
+page. An ordinary date picker opened with 330 date cells and no price hint
+or duration control. Clicking the target departure and return dates
+without submitting Search still left the picker unpriced and emitted no
+`GetCalendarPicker` request. Other unrelated or unclassified supporting
+operations were kept blocked. This does not establish what would enable
+pricing on the landing page. The known search document remains outside
+the guarded workflow. The pilot sent zero calendar POSTs and added zero
+genuine observations. Job 58 remains queued. A live Munich run was deferred
+because Queenstown did not reach the priced calendar. Local Chromium
+regressions cover both routes, separate lookup admission, and selecting
+dates when the duration controls are initially absent.

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
 import { configureCalendar, displayedMonth } from "../examples/calendar-browser-controls.mjs";
-import { genericRules, matchesCalendar } from "../examples/calendar-browser-discovery.mjs";
+import { genericRules, isAirportLookup, matchesCalendar } from "../examples/calendar-browser-discovery.mjs";
 import { browserChoice } from "../src/browser.ts";
 
 const request = {
@@ -33,6 +33,20 @@ test("calendar browser guard distinguishes the landing, search document and matc
   );
 });
 
+test("autocomplete permits only the one observed airport lookup in its own setup phase", () => {
+  const url = new URL("https://www.google.com/_/FlightsFrontendUi/data/batchexecute?rpcids=H028ib");
+  const phase = "origin: enter airport code";
+  const encode = (...names) =>
+    new URLSearchParams({
+      "f.req": JSON.stringify([names.map((name) => [name, '["OKC"]', null, "generic"])]),
+    }).toString();
+  assert.equal(isAirportLookup(url, "POST", encode("H028ib"), phase), true);
+  assert.equal(isAirportLookup(url, "POST", encode("H028ib", "Other"), phase), false);
+  assert.equal(isAirportLookup(url, "POST", encode("Other"), phase), false);
+  assert.equal(isAirportLookup(url, "POST", encode("H028ib"), "calendar navigation"), false);
+  assert.equal(isAirportLookup(url, "GET", encode("H028ib"), phase), false);
+});
+
 test("Chromium independently selects two routes, changes settings and advances the calendar locally", async (t) => {
   const executablePath = browserChoice()?.bin;
   if (!executablePath) return t.skip("Chromium unavailable");
@@ -43,7 +57,7 @@ test("Chromium independently selects two routes, changes settings and advances t
     const form = `
       <input aria-label="Where from?"><input aria-label="Where to?">
       <div id="choices"></div>
-      <button id="trip">One way</button><button id="party">1 passenger</button>
+      <button id="trip">One way</button><button id="party" aria-label="Change number of travellers">1</button>
       <button id="cabin">Business</button><button id="currency" aria-label="Currency EUR">EUR</button>
       <input aria-label="Departure">
       <div id="calendar" hidden>
@@ -102,6 +116,33 @@ test("Chromium independently selects two routes, changes settings and advances t
     assert.equal(await page.locator('[aria-label="Where to? ZQN"]').count(), 0);
     assert.equal(await page.getByText("13 day trips", { exact: true }).count(), 1);
     assert.equal(await displayedMonth(page), "2027-05");
+    await page.setContent(form);
+    await page.evaluate(() => {
+      const duration = document.querySelector("#duration");
+      duration.parentElement.hidden = true;
+      const start = document.querySelector("[data-iso]");
+      const end = start.cloneNode(true);
+      end.dataset.iso = "2027-02-13";
+      end.textContent = "13";
+      start.after(end);
+      start.onclick = () => {
+        start.dataset.selected = "true";
+      };
+      end.onclick = () => {
+        if (start.dataset.selected === "true") {
+          end.dataset.selected = "true";
+          duration.textContent = "12 day trips";
+          duration.parentElement.hidden = false;
+        }
+      };
+    });
+    await configureCalendar(
+      page,
+      { ...request, departure: { from: "2027-02-01", through: "2027-03-31" } },
+      () => {},
+      () => false,
+    );
+    assert.equal(await page.locator('[data-iso="2027-02-13"][data-selected="true"]').count(), 1);
   } finally {
     await browser.close();
   }
