@@ -23,6 +23,7 @@ async function airport(page, label, code, check, phase) {
   check();
   const option = page
     .getByRole("option", { name: exactCode(code) })
+    .or(page.locator('[role="option"],[role="menuitem"],[role="listbox"] li').filter({ hasText: exactCode(code) }))
     .filter({ visible: true })
     .first();
   phase("select airport suggestion");
@@ -57,7 +58,14 @@ async function ensureOption(page, current, menu, item, check) {
       .getByRole("button", { name, exact: true })
       .or(page.getByRole("combobox", { name, exact: true }))
       .filter({ visible: true });
-  const selected = control(current).or(page.locator(`[aria-label="${current}"]:visible`));
+  const selected = control(current)
+    .or(page.locator(`[aria-label="${current}"]:visible`))
+    .or(
+      page.locator('button,[role="combobox"]').filter({
+        hasText: new RegExp(`^\\s*${current}\\s*$`),
+        visible: true,
+      }),
+    );
   const available = control(menu);
   await selected.or(available).first().waitFor({ timeout: 5000 });
   if (await selected.count()) return;
@@ -107,7 +115,7 @@ async function setDuration(page, nights, check) {
   for (let i = 0; i < 15; i++) {
     const current = Number((await label.innerText({ timeout })).match(/^\d+/)?.[0]);
     if (current === nights) return;
-    const buttons = label.locator("..").getByRole("button");
+    const buttons = label.locator("xpath=ancestor::*[count(descendant::button)=2][1]").locator("button:visible");
     if (!Number.isInteger(current) || (await buttons.count()) !== 2)
       throw new Error("Unrecognized trip length controls.");
     check();
@@ -137,7 +145,7 @@ export async function displayedMonth(page) {
   });
 }
 
-export async function configureCalendar(page, request, check, ready, phase = () => {}) {
+export async function configureCalendar(page, request, check, ready, phase = () => {}, onUnpriced) {
   if (
     request.mode !== "fixed-duration" ||
     request.adults !== 1 ||
@@ -165,7 +173,15 @@ export async function configureCalendar(page, request, check, ready, phase = () 
     epochDay(request.departure.through) - epochDay(request.departure.from) >= MAX_PASSIVE_CALENDAR_DAYS
   )
     throw new Error("Select one window spanning at most two adjacent months.");
-  const departureInput = page.locator('input[aria-label="Departure"]:visible').first();
+  const originInput = page
+    .locator(`input[aria-label^="Where from?"][aria-label$=" ${request.origin}"]:visible`)
+    .first();
+  const routeForm = originInput.locator(`xpath=ancestor::*[
+    descendant::input[starts-with(@aria-label, 'Where to?') and
+      substring(@aria-label, string-length(@aria-label) - 3) = ' ${request.destination}'] and
+    descendant::input[@aria-label='Departure']
+  ][1]`);
+  const departureInput = routeForm.locator('input[aria-label="Departure"]:visible').first();
   phase("calendar picker");
   await click(departureInput);
   phase("trip duration");
@@ -181,8 +197,9 @@ export async function configureCalendar(page, request, check, ready, phase = () 
     for (const date of [request.departure.from, returning]) {
       await moveCalendar(page, month(date), check, ready);
       if (ready()) return;
-      const day = page.locator(`[role="gridcell"][data-iso="${date}"][aria-hidden="false"]`).first();
-      await click(day);
+      const day = page.locator(`[role="gridcell"][data-iso="${date}"][aria-hidden="false"]:visible`).first();
+      const action = day.getByRole("button").first();
+      await click((await action.count()) ? action : day);
       check();
     }
     if (ready()) return;
@@ -193,7 +210,11 @@ export async function configureCalendar(page, request, check, ready, phase = () 
       () => false,
     );
     check();
-    if (!priced && !ready()) throw new Error("The landing-page date picker did not expose a priced calendar.");
+    if (!priced && !ready()) {
+      await onUnpriced?.(departureInput);
+      if (!ready() && !(await duration.isVisible()))
+        throw new Error("The landing-page date picker did not expose a priced calendar.");
+    }
   }
   if (ready()) return;
   await setDuration(page, request.nights, check);

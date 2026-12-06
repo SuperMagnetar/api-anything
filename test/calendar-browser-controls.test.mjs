@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
 import { configureCalendar, displayedMonth } from "../examples/calendar-browser-controls.mjs";
-import { genericRules, isAirportLookup, matchesCalendar } from "../examples/calendar-browser-discovery.mjs";
+import {
+  airportMetadataCodes,
+  documentKind,
+  genericRules,
+  isAirportLookup,
+  matchesCalendar,
+} from "../examples/calendar-browser-discovery.mjs";
 import { browserChoice } from "../src/browser.ts";
 
 const request = {
@@ -22,6 +28,9 @@ test("calendar browser guard distinguishes the landing, search document and matc
   );
   const url = (path) => new URL(path, "https://www.google.com");
   assert.equal(allows(url("/travel/flights")), true);
+  assert.equal(documentKind(url("/travel/flights")), "plain-landing");
+  assert.equal(documentKind(url("/travel/flights?tfs=example&tfu=example")), "route-state-landing");
+  assert.equal(documentKind(url("/travel/flights/search")), "flight-search");
   assert.equal(allows(url("/travel/flights/search?q=flight")), false);
   assert.equal(allows(url("/private/help")), true);
   assert.equal(allows(url("/private/help?a=1")), false);
@@ -55,20 +64,22 @@ test("Chromium independently selects two routes, changes settings and advances t
     const page = await browser.newPage();
     await page.route("**/*", (route) => route.abort());
     const form = `
-      <input aria-label="Where from?"><input aria-label="Where to?">
+      <input id="unrelated" aria-label="Departure" onclick="this.dataset.clicked='yes'">
+      <section><input aria-label="Where from?"><input aria-label="Where to?">
       <div id="choices"></div>
       <button id="trip">One way</button><button id="party" aria-label="Change number of travellers">1</button>
       <button id="cabin">Business</button><button id="currency" aria-label="Currency EUR">EUR</button>
-      <input aria-label="Departure">
+      <input id="route-departure" aria-label="Departure">
       <div id="calendar" hidden>
         <div><button id="minus">−</button><span id="duration">10 day trips</span><button id="plus">+</button></div>
         <button aria-label="Previous" id="previous">‹</button><button aria-label="Next" id="next">›</button>
         <div role="gridcell" data-iso="2027-02-01" aria-hidden="false">1</div>
       </div>
-      <script>(() => {
+      </section><script>(() => {
         const options = (text, onSelect) => {
           const item = document.createElement("button");
           item.setAttribute("role", "option");
+          if (["OKC", "ZQN", "MUC"].includes(text)) item.setAttribute("aria-label", "Airport suggestion");
           item.textContent = text;
           item.onclick = () => {onSelect(); item.remove();};
           choices.replaceChildren(item);
@@ -81,7 +92,7 @@ test("Chromium independently selects two routes, changes settings and advances t
         trip.onclick = () => options("Round trip", () => trip.textContent = "Round trip");
         cabin.onclick = () => options("Economy", () => cabin.textContent = "Economy");
         currency.onclick = () => options("USD", () => currency.setAttribute("aria-label", "Currency USD"));
-        document.querySelector('[aria-label="Departure"]').onclick = () => calendar.hidden = false;
+        document.querySelector('#route-departure').onclick = () => calendar.hidden = false;
         let durationValue = 10, month = 2;
         minus.onclick = () => duration.textContent = --durationValue + " day trips";
         plus.onclick = () => duration.textContent = ++durationValue + " day trips";
@@ -100,6 +111,7 @@ test("Chromium independently selects two routes, changes settings and advances t
     assert.equal(await page.locator('[aria-label="Where to? ZQN"]').count(), 1);
     assert.equal(await page.getByText("12 day trips", { exact: true }).count(), 1);
     assert.equal(await displayedMonth(page), "2027-04");
+    assert.equal(await page.locator("#unrelated[data-clicked]").count(), 0);
     const munich = {
       ...request,
       destination: "MUC",
@@ -146,4 +158,16 @@ test("Chromium independently selects two routes, changes settings and advances t
   } finally {
     await browser.close();
   }
+});
+
+test("airport metadata admits only airports from the selected route in a single metadata operation", () => {
+  const url = new URL("https://www.google.com/_/FlightsFrontendUi/data/batchexecute?rpcids=tDoGIe");
+  const phase = "destination: select airport suggestion";
+  const encode = (...codes) =>
+    new URLSearchParams({
+      "f.req": JSON.stringify([[["tDoGIe", JSON.stringify([null, codes.map((code) => [code, 0])]), null, "generic"]]]),
+    }).toString();
+  assert.deepEqual(airportMetadataCodes(url, "POST", encode("ZQN"), phase, request), ["ZQN"]);
+  assert.equal(airportMetadataCodes(url, "POST", encode("DFW"), phase, request), undefined);
+  assert.equal(airportMetadataCodes(url, "POST", encode("ZQN"), "trip duration", request), undefined);
 });

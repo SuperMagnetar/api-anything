@@ -1182,3 +1182,69 @@ genuine observations. Job 58 remains queued. A live Munich run was deferred
 because Queenstown did not reach the priced calendar. Local Chromium
 regressions cover both routes, separate lookup admission, and selecting
 dates when the duration controls are initially absent.
+
+#### Calendar initialization comparison
+
+The previously working Chromium profile had a route-state URL at the
+ordinary `/travel/flights` path. Both `tfs` and `tfu` were present on the
+referrer of all 65 locally captured calendar requests. Only key presence
+and normalized fields were inspected. The working profile encoded the
+airport pair in both legs. An independently prepared unpriced picker
+initially had neither state field. After confirming the dates its route
+state encoded the two selected dates and a geographic origin, with no
+destination airport. The state fields alone are therefore insufficient
+evidence of successful initialization.
+
+The driver now uses the departure control in the group containing both
+verified airports. It clicks the date cell's visible action where present,
+then confirms with Done and waits for the browser's own in-page route-state
+transition. It does not construct the URL or copy its parameters. The
+zero-send `--probe-handoff` option records attempted navigation and RPC
+classes after date confirmation without releasing a request during that
+phase. Blank or unsupported calendars cannot complete jobs.
+
+Driver trace reasons now distinguish a matching robots prohibition,
+unavailable policy, the local origin allowlist, redirects and subframes,
+request or phase mismatches, unclassified operations, and the local
+request budgets. Traces contain no request URLs with query values,
+headers, bodies or credentials. At the measured in-page transition the
+browser remained on `/travel/flights` and no robots disallow rule matched.
+The probe did not establish that a disallowed search navigation is
+required to initialize the priced calendar.
+
+The working HAR includes one successful `tDoGIe` airport metadata lookup.
+Its normalized payload requests airport codes and its response contains
+airport records. The driver admits only this single batch operation with
+an exact airport identifier drawn from the selected route, during the
+airport setup phase, once per airport. It has a separate count from
+autocomplete and calendar pricing. Unclassified metrics, image prefetches
+and other operations remain subject to their earlier guards.
+
+The scoped picker, route metadata lookups and duration controls subsequently
+completed independent OKC–ZQN discovery at 11 nights. The plain landing
+document remained the only admitted document path. Run 80 covered March
+1–April 30 and stored 61 precise network fares after CDP reported an abort.
+The bounded buffer held the terminal frame and all 61 dates. It supplied
+30 April dates to job 58. A separately paced May-targeted run admitted one
+April 1–May 31 request, received HTTP/3 200 and `loadingFinished`, and
+stored another 61 precise, live fares in run 81. It completed both the
+original April–May job 58 (61/61) and the May job 59 (31/31). There was no
+DOM-derived substitution, direct replay or unattended execution.
+
+The same fresh-profile workflow independently selected Munich as the second
+destination. One admitted OKC–MUC calendar POST at 11 nights covered April
+1–May 31. CDP reported HTTP/3 200 followed by `ERR_ABORTED` after 22,738
+decoded bytes. Run 82 retained intact terminal framing and 61 precise live
+fares, completing the May-only Munich job 60 with 31/31 dates. The
+application rejected earlier calendar candidates that did not overlap
+the requested window. No restricted navigation was sent and no scheduled
+worker was started.
+
+Some fresh landings replace the editor during hydration. The driver waits
+for a stable main-frame commit, and allows one editor retry after a
+permitted plain-landing replacement only if no lookup or fare request
+was sent. Airport options may show a code in text while omitting it from
+their accessible name, so the selector checks both and verifies the
+collapsed airport field. The local suite covers that variation and a
+competing Departure field. The live priced calendar's duration controls
+are selected within their own two-button group.

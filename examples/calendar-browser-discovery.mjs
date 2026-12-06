@@ -22,6 +22,18 @@ function requestSummary(url, method, type) {
   const operation = url?.pathname.split("/").at(-1) ?? "";
   const batch = operation === "batchexecute" && /^\/_\/[A-Za-z]+\/data\/batchexecute$/.test(url.pathname);
   const ids = batch ? url.searchParams.get("rpcids") : undefined;
+  const paths = [
+    "/_/FlightsFrontendUi/",
+    "/_/mss/",
+    "/_/ss/",
+    "/travel/",
+    "/images/",
+    "/log",
+    "/gen_204",
+    "/gstatic/",
+    "/og/",
+  ];
+  const family = url && paths.find((path) => url.pathname.startsWith(path));
   return {
     host: google ? hostname : "other",
     kind: type,
@@ -29,7 +41,28 @@ function requestSummary(url, method, type) {
     operation: /^(?:Get[A-Za-z]{1,60}|batchexecute|gen_204)$/.test(operation) ? operation : undefined,
     rpcPath: batch ? url.pathname : undefined,
     rpcIds: ids && /^[A-Za-z0-9,]{1,70}$/.test(ids) ? ids : undefined,
+    navigation: ["Document", "document"].includes(type) ? documentKind(url) : undefined,
+    family,
+    assetType:
+      hostname === "www.gstatic.com" ? /\.(js|css|json|svg|wbn|wasm|woff2|png)$/i.exec(url.pathname)?.[1] : undefined,
   };
+}
+
+export function documentKind(url) {
+  if (url?.origin !== host) return "other-origin";
+  if (url.pathname === landing)
+    return url.searchParams.has("tfs") || url.searchParams.has("tfu") ? "route-state-landing" : "plain-landing";
+  if (url.pathname.startsWith(`${landing}/search`)) return "flight-search";
+  if (url.pathname.startsWith("/sorry/")) return "challenge";
+  return "other-google-page";
+}
+
+function visibleButton(page, text) {
+  return page
+    .getByRole("button", { name: text })
+    .or(page.locator("button").filter({ hasText: text }))
+    .filter({ visible: true })
+    .first();
 }
 
 function landingRequest(url) {
@@ -96,10 +129,10 @@ async function policies() {
     assetOrigins.map(async (origin) => {
       try {
         const response = await fetch(`${origin}/robots.txt`, { redirect: "error", signal: AbortSignal.timeout(5000) });
-        if (!response.ok) return [origin, () => false];
+        if (!response.ok) return [origin, null];
         return [origin, genericRules(await response.text())];
       } catch {
-        return [origin, () => false];
+        return [origin, null];
       }
     }),
   );
@@ -115,37 +148,69 @@ export function matchesCalendar(input, selected) {
   );
 }
 
-export function isAirportLookup(url, method, form, phase) {
+function batchArgument(url, method, form, rpcId) {
   if (
     url.origin !== host ||
     url.pathname !== airportBatch ||
     method !== "POST" ||
-    !/^(?:origin|destination): (?:enter airport code|select airport suggestion)$/.test(phase) ||
     url.searchParams.getAll("rpcids").length !== 1 ||
-    url.searchParams.get("rpcids") !== airportRpc ||
+    url.searchParams.get("rpcids") !== rpcId ||
     typeof form !== "string" ||
     form.length > 16_384
   )
-    return false;
+    return;
   try {
     const raw = new URLSearchParams(form).getAll("f.req");
-    if (raw.length !== 1) return false;
+    if (raw.length !== 1) return;
     const batch = JSON.parse(raw[0]);
-    return (
+    if (
       Array.isArray(batch) &&
       batch.length === 1 &&
       Array.isArray(batch[0]) &&
       batch[0].length === 1 &&
       Array.isArray(batch[0][0]) &&
-      batch[0][0][0] === airportRpc &&
+      batch[0][0][0] === rpcId &&
       typeof batch[0][0][1] === "string"
-    );
-  } catch {
-    return false;
-  }
+    )
+      return batch[0][0][1];
+  } catch {}
 }
 
-async function run(file, watchId, from, through, nights) {
+export function isAirportLookup(url, method, form, phase) {
+  return (
+    /^(?:origin|destination): (?:enter airport code|select airport suggestion)$/.test(phase) &&
+    batchArgument(url, method, form, airportRpc) !== undefined
+  );
+}
+
+export function airportMetadataCodes(url, method, form, phase, selected) {
+  if (!/^(?:origin|destination): (?:enter airport code|select airport suggestion)$/.test(phase)) return;
+  const argument = batchArgument(url, method, form, "tDoGIe");
+  if (!argument) return;
+  try {
+    const parsed = JSON.parse(argument);
+    const airports = parsed?.[1];
+    if (
+      !Array.isArray(parsed) ||
+      parsed.length !== 2 ||
+      parsed[0] !== null ||
+      !Array.isArray(airports) ||
+      airports.length < 1 ||
+      airports.length > 2 ||
+      !airports.every(
+        (airport) =>
+          Array.isArray(airport) &&
+          airport.length === 2 &&
+          [selected.origin, selected.destination].includes(airport[0]) &&
+          airport[1] === 0,
+      )
+    )
+      return;
+    return [...new Set(airports.map(([code]) => code))];
+  } catch {}
+}
+
+async function run(file, watchId, from, through, nights, mode) {
   if (!file || !statSync(file).isFile()) throw new Error("Select an existing Fare Atlas database.");
   const store = new FlightStore(file);
   let browser;
@@ -154,11 +219,13 @@ async function run(file, watchId, from, through, nights) {
   let stop;
   let sent = 0;
   let auxiliary = 0;
+  const metadataAirports = new Set();
   let assets = 0;
   let documents = 0;
   let job;
   let phase = "preflight";
   let release;
+  let handoff;
   const trace = process.env.API_ANYTHING_CALENDAR_DRIVER_TRACE === "1";
   const report = (entry) => {
     if (trace) console.error(JSON.stringify(entry));
@@ -184,8 +251,14 @@ async function run(file, watchId, from, through, nights) {
     if ((timing.cooldownUntilMs ?? 0) > now || now - (timing.lastCheckedAtMs ?? 0) < watch.minIntervalMs)
       throw new Error("Provider is cooling down or pacing.");
     const permitted = await policies();
-    const allowed = (url) => permitted.get(url.origin)?.(url) === true;
-    if (!allowed(new URL(host + landing)) || !allowed(new URL(`${host + rpc}GetCalendarPicker`)))
+    const accessReason = (url) => {
+      if (!url) return "invalid-url";
+      if (!permitted.has(url.origin)) return "application-origin-allowlist";
+      const rules = permitted.get(url.origin);
+      if (!rules) return "robots-unavailable";
+      return rules(url) ? null : "robots-disallow";
+    };
+    if (accessReason(new URL(host + landing)) || accessReason(new URL(`${host + rpc}GetCalendarPicker`)))
       throw new Error("Landing or calendar request did not pass the access instructions.");
     browser = await chromium.connectOverCDP(await attachEndpoint(), { noDefaults: true, timeout: 5000 });
     const pages = browser.contexts().flatMap((entry) => entry.pages());
@@ -199,6 +272,25 @@ async function run(file, watchId, from, through, nights) {
     cdp = await page.context().newCDPSession(page);
     const { frameTree } = await cdp.send("Page.getFrameTree");
     const mainFrame = frameTree.frame.id;
+    let lastLandingCommit = Date.now();
+    cdp.on("Page.frameNavigated", ({ frame }) => {
+      if (frame.id === mainFrame) lastLandingCommit = Date.now();
+    });
+    cdp.on("Page.navigatedWithinDocument", (event) => {
+      if (event.frameId !== mainFrame) return;
+      const url = URL.parse(event.url);
+      report({
+        event: "in-page-navigation",
+        phase,
+        navigation: documentKind(url),
+        reason: accessReason(url),
+        hasRouteState: url?.searchParams.has("tfs"),
+        hasUiState: url?.searchParams.has("tfu"),
+      });
+      if (handoff) handoff.navigation = documentKind(url);
+      if (accessReason(url)) stop = refusedNavigation(url);
+    });
+    await cdp.send("Page.enable");
     const check = () => {
       if (stop) throw new Error(stop);
     };
@@ -221,33 +313,55 @@ async function run(file, watchId, from, through, nights) {
         const decision = (allowed, reason) => report({ event: "request", phase, allowed, reason, ...meta });
         const document = event.resourceType === "Document";
         const topLevel = document && event.frameId === mainFrame;
+        const denied = accessReason(url);
         if (document && !topLevel) {
           if (
             ["https://consent.google.com", "https://accounts.google.com"].includes(url?.origin) ||
             (url?.origin === host && url.pathname.startsWith("/sorry/"))
           )
             stop = refusedNavigation(url);
-          decision(false, "subframe");
+          decision(false, denied ?? "application-subframe");
           await fail();
           return;
         }
-        if (!url || !allowed(url) || (event.redirectedRequestId && !document)) {
+        if (denied || (event.redirectedRequestId && !document)) {
           if (topLevel) stop = refusedNavigation(url);
-          decision(false, !url || !allowed(url) ? "policy-or-origin" : "redirect");
+          if (topLevel && handoff) handoff.navigation = documentKind(url);
+          decision(false, denied ?? "application-resource-redirect");
+          await fail();
+          return;
+        }
+        if (handoff) {
+          if (topLevel) handoff.navigation = documentKind(url);
+          if (meta.operation && !handoff.operations.includes(meta.operation) && handoff.operations.length < 12)
+            handoff.operations.push(meta.operation);
+          decision(false, "application-zero-send-handoff-probe");
           await fail();
           return;
         }
         const method = event.request.method;
         const google = url.origin === host;
         let admit = false;
+        const metadata = !stop && airportMetadataCodes(url, method, event.request.postData, phase, selected);
+        let reason = stop ? "application-stopped" : "application-unclassified-request";
         if (!stop && topLevel) {
           admit = method === "GET" && documents < 2 && landingRequest(url);
           if (admit) documents++;
           else
             stop =
               documents >= 2 && landingRequest(url) ? "Landing navigation budget exhausted." : refusedNavigation(url);
+          reason = documents >= 2 ? "application-document-budget" : "application-landing-path-or-parameters";
         } else if (!stop && google && url.pathname === `${rpc}GetCalendarPicker` && method === "POST") {
           const request = calendarRequestFromForm(event.request.postData, "USD");
+          if (request?.mode === "fixed-duration")
+            report({
+              event: "calendar-candidate",
+              phase,
+              origin: request.origin,
+              destination: request.destination,
+              nights: request.nights,
+              departure: request.departure,
+            });
           const today = Math.floor(Date.now() / 86_400_000);
           admit =
             sent === 0 &&
@@ -255,9 +369,22 @@ async function run(file, watchId, from, through, nights) {
             epochDay(request.departure.from) >= today &&
             epochDay(request.departure.through) + request.nights <= today + watch.bookingHorizonDays;
           if (admit) sent++;
+          reason =
+            sent > 0
+              ? "application-calendar-budget"
+              : !matchesCalendar(request, selected)
+                ? "application-calendar-request-mismatch"
+                : "application-watch-horizon";
         } else if (!stop && isAirportLookup(url, method, event.request.postData, phase)) {
           admit = auxiliary < 6;
           if (admit) auxiliary++;
+          reason = "application-airport-lookup-budget";
+        } else if (metadata) {
+          admit = metadata.every((code) => !metadataAirports.has(code));
+          if (admit) for (const code of metadata) metadataAirports.add(code);
+          reason = "application-airport-metadata-already-requested";
+        } else if (!stop && google && url.pathname === airportBatch) {
+          reason = "application-unapproved-batch-or-setup-phase";
         } else if (
           !stop &&
           method === "GET" &&
@@ -265,13 +392,15 @@ async function run(file, watchId, from, through, nights) {
         ) {
           admit = assets < 120;
           if (admit) assets++;
+          reason = "application-resource-budget";
         } else if (!stop && google && ["XHR", "Fetch"].includes(event.resourceType) && url.pathname.startsWith(rpc)) {
           const operation = url.pathname.slice(rpc.length);
           stop = /^Get[A-Za-z]{1,60}$/.test(operation)
             ? `Unsupported supporting Flights operation: ${operation}.`
             : "Unrecognized supporting Flights RPC.";
+          reason = "application-unapproved-supporting-rpc";
         }
-        decision(admit, admit ? undefined : "workflow-or-budget");
+        decision(admit, admit ? undefined : reason);
         await (admit ? cdp.send("Fetch.continueRequest", { requestId }) : fail());
       })().catch(() => {
         stop = "Request guard failed.";
@@ -282,18 +411,76 @@ async function run(file, watchId, from, through, nights) {
     check();
     if (await page.evaluate(() => !!navigator.serviceWorker?.controller))
       throw new Error("A controlling service worker makes the request budget unverifiable.");
-    phase = "landing readiness";
-    await page.locator('input[aria-label^="Where from?"]:visible').first().waitFor({ timeout: 8000 });
-    check();
-    await configureCalendar(
-      page,
-      selected,
-      check,
-      () => sent > 0,
-      (step) => {
-        phase = step;
-      },
-    );
+    const waitForLanding = async () => {
+      phase = "landing readiness";
+      const airportEditor = page.locator('input[aria-label^="Where from?"]:visible').first();
+      const deadline = Date.now() + 8000;
+      for (;;) {
+        check();
+        if ((await airportEditor.isVisible()) && Date.now() - lastLandingCommit >= 900) return;
+        if (Date.now() >= deadline) throw new Error("The landing-page airport editor did not settle.");
+        await page.waitForTimeout(150);
+      }
+    };
+    const configure = () =>
+      configureCalendar(
+        page,
+        selected,
+        check,
+        () => sent > 0,
+        (step) => {
+          phase = step;
+        },
+        async (departureInput) => {
+          const doneButton = visibleButton(page, /^Done\.?$/);
+          if (mode === "--probe-handoff") {
+            phase = "zero-send search handoff";
+            handoff = { operations: [] };
+            handoff.doneVisible = await doneButton.isVisible();
+            if (await doneButton.count()) await doneButton.click({ timeout: 2500 });
+            const search = visibleButton(page, /^Search\.?$/);
+            handoff.searchVisible = await search.waitFor({ timeout: 1800 }).then(
+              () => true,
+              () => false,
+            );
+            if (handoff.searchVisible) await search.click({ timeout: 2500 });
+            await page.waitForTimeout(1400);
+            throw new Error("Zero-send handoff probe finished.");
+          }
+          phase = "confirm calendar dates";
+          await doneButton.click({ timeout: 3500 });
+          await page.waitForURL((url) => documentKind(url) === "route-state-landing", { timeout: 4500 });
+          check();
+          phase = "open initialized calendar";
+          await departureInput.click({ timeout: 3500 });
+          await page
+            .getByText(/^\d+ (?:day|night) trips?$/)
+            .filter({ visible: true })
+            .first()
+            .waitFor({ timeout: 5500 })
+            .catch((error) => {
+              if (!sent) throw error;
+            });
+        },
+      );
+    await waitForLanding();
+    const initialCommit = lastLandingCommit;
+    try {
+      await configure();
+    } catch (error) {
+      if (
+        stop ||
+        sent ||
+        auxiliary ||
+        !phase.startsWith("origin") ||
+        lastLandingCommit === initialCommit ||
+        documentKind(URL.parse(page.url())) !== "plain-landing"
+      )
+        throw error;
+      report({ event: "editor-replaced-before-airport-request" });
+      await waitForLanding();
+      await configure();
+    }
     for (let i = 0; i < 120 && !done() && !stop; i++) {
       if ((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()) stop = "Provider entered cooldown.";
       if (
@@ -310,9 +497,11 @@ async function run(file, watchId, from, through, nights) {
       jobId: job.jobId,
       sent,
       auxiliary,
+      airportMetadata: metadataAirports.size,
       assets,
       documents,
       phase,
+      handoff,
       status: done() ? "complete" : "pending",
       outcome: stop ?? jobState()?.outcome,
     };
@@ -364,9 +553,11 @@ async function run(file, watchId, from, through, nights) {
       jobId: job?.jobId,
       sent,
       auxiliary,
+      airportMetadata: metadataAirports.size,
       assets,
       documents,
       phase,
+      handoff,
       status: "stopped",
       outcome: stop ?? String(error.message).split("\n")[0],
     };
