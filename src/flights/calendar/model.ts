@@ -2,6 +2,7 @@ import { z } from "zod";
 import { flightFailureSchemas, flightRequestSchema, wholeAmount } from "../model.js";
 
 export const CALENDAR_WINDOW_DAYS = 61;
+export const MAX_PASSIVE_CALENDAR_DAYS = 62;
 const DAY_MS = 86_400_000;
 export const epochDay = (date: string) => Date.parse(date) / DAY_MS;
 export const isoDate = (day: number) => new Date(day * DAY_MS).toISOString().slice(0, 10);

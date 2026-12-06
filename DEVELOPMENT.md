@@ -1019,3 +1019,48 @@ calendar HTTP/2 comparison was not performed because this Chromium process
 was already running with QUIC enabled. A separate launch with QUIC disabled
 would require re-establishing the same ordinary route and changing only that
 launch setting. No worker or automatic route setup was enabled.
+
+#### Rendered prices versus request completion
+
+Inspecting the existing Chromium tab issued no request. The July 2027 grid
+displayed prices for all 31 dates with the 11-day setting after the earlier
+aborted request. The page's Resource Timing buffer reported 11,676 decoded
+bytes for each of the August and July failures (14.310 s and 12.129 s).
+Nearby successful passive HTTP/3 entries took 2.479–3.978 s and delivered
+21,090–22,776 decoded bytes. The browser displayed prices without a saved
+response for July. The evidence does not identify whether they came from
+the partially received stream or data already in the browser.
+
+A localhost control confirmed the page could consume a stream through EOF
+while CDP reported `loadingFailed` with `ERR_ABORTED`. It happened with one
+observer and no interception, with two observers and no interception, and
+with two observers and request interception. In a separate arm, a deliberate
+page abort after the first chunk produced the same CDP event without reaching
+EOF. A second click reused the displayed value in memory in every arm and
+sent no request. This means the CDP event alone cannot establish a frontend
+abort or incomplete data. It does not prove which behavior Google uses.
+The collector still requires verified terminal framing and full coverage
+before accepting an aborted response as complete.
+
+Guarded probes rejected an August–September window extending past the
+watch horizon and uncovered a separate application mismatch. July–August
+is 62 dates. The passive decoder accepted it while the discovery queue
+allowed at most 61. Passive planning now shares the 62-date limit with
+its decoder. The horizon check and automated planner limit are unchanged.
+
+Two later guarded requests for 10-night OKC–ZQN calendars (June–July and
+July–August, 2027) completed at the transport level over HTTP/3. Each
+returned HTTP 200 and 363 decoded bytes. The collector retrieved both bodies.
+The first was recorded only as an unusable body. With the improved failure
+reporting, the second classified as a provider error. The collector now
+carries in-band rate and access failures through the same persisted cooldown
+path as HTTP errors. Neither lookup saved prices or completed jobs 56 or 57.
+Earlier jobs 54 and 55 remain pending. No rate limit, access denial or
+challenge was observed in the classified attempt.
+
+HTTP/3 has now delivered successful passive prices, cancelled streams that
+left visible prices, and completed provider-error responses. Changing
+protocol alone would not isolate the application error. No HTTP/2 arm was
+run. A meaningful comparison would need matched requests in equivalent
+browser sessions and separate accounting for frontend aborts and
+provider-level errors. No independent route configuration was enabled.

@@ -1,13 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
-  CALENDAR_WINDOW_DAYS,
   type CalendarRequest,
   type CalendarSource,
   calendarRequestSchema,
   calendarSourceSchema,
   epochDay,
   isoDate,
+  MAX_PASSIVE_CALENDAR_DAYS,
 } from "../calendar/model.js";
 import { type FlightSearchRequest, flightRequestSchema, providerIdSchema, wholeAmount } from "../model.js";
 import {
@@ -214,7 +214,7 @@ export class CalendarWatchStore {
         request.nights > watch.maxNights ||
         request.departure.from < sweep ||
         epochDay(request.departure.through) + request.nights > epochDay(sweep) + watch.bookingHorizonDays ||
-        epochDay(request.departure.through) - epochDay(request.departure.from) >= CALENDAR_WINDOW_DAYS
+        epochDay(request.departure.through) - epochDay(request.departure.from) >= MAX_PASSIVE_CALENDAR_DAYS
       )
         throw new Error("Select one eligible window for the enabled watch.");
       const rows = this.db

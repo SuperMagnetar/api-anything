@@ -39,6 +39,19 @@ test("passive calendar preserves exact 12-night pairs, coverage and dashboard hi
   assert.equal(calendarFromBody(request, body(capture.rows), capture.observedAtMs, true), undefined);
   assert.equal(calendarFromBody(request, streamed + terminal, capture.observedAtMs, true).covered, 61);
   assert.equal(calendarFromBody(request, `${streamed}${terminal}40\n[`, capture.observedAtMs, true), undefined);
+  const failures = [];
+  for (const code of [8, 7, 13]) {
+    const rpcError = frame(JSON.stringify([["wrb.fr", null, null, null, null, [code]]])) + terminal;
+    assert.equal(
+      calendarFromBody(request, rpcError, capture.observedAtMs, false, (failure) => failures.push(failure)),
+      undefined,
+    );
+  }
+  assert.deepEqual(failures, [
+    { status: "rate-limited" },
+    { status: "unavailable", reason: "access-required" },
+    { status: "transient-failure", reason: "provider-error" },
+  ]);
   for (const { departureDate, returnDate } of complete.response.quotes)
     assert.equal(epochDay(returnDate) - epochDay(departureDate), 12);
   assert.equal(calendarFromBody(request, body(capture.rows.slice(1)), capture.observedAtMs).response.status, "partial");
@@ -140,6 +153,29 @@ test("passive discovery joins manual coverage, reuses completed evidence and iso
     const cached = { ...request, departure: { from: "2027-05-01", through: "2027-05-01" } };
     const run = save(cached, "live", "empty");
     assert.equal(state.store.watches.queuePassiveWindow(watch.id, cached, provider, now).matched.runId, run.id);
+    const long = { ...request, departure: { from: "2027-07-01", through: "2027-08-31" } };
+    const fullMonths = state.store.watches.queuePassiveWindow(watch.id, long, provider, now);
+    assert.ok(fullMonths.jobId > 0);
+    assert.throws(
+      () =>
+        state.store.watches.queuePassiveWindow(
+          watch.id,
+          { ...long, departure: { ...long.departure, through: "2027-09-01" } },
+          provider,
+          now,
+        ),
+      /eligible window/,
+    );
+    assert.throws(
+      () =>
+        state.store.watches.queuePassiveWindow(
+          watch.id,
+          { ...long, departure: { from: "2027-08-01", through: "2027-09-30" } },
+          provider,
+          now,
+        ),
+      /eligible window/,
+    );
   } finally {
     state.close();
   }

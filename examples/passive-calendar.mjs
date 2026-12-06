@@ -2,7 +2,7 @@
 import { statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { attachEndpoint, attachLock } from "../src/attach.ts";
-import { calendarRequestSchema, epochDay } from "../src/flights/calendar/model.ts";
+import { calendarRequestSchema, epochDay, MAX_PASSIVE_CALENDAR_DAYS } from "../src/flights/calendar/model.ts";
 import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
 import { FlightStore } from "../src/flights/storage.ts";
 import { claim } from "../src/lock.ts";
@@ -35,13 +35,13 @@ export function calendarRequestFromForm(form, currency) {
           : undefined,
     );
     const dates = request.mode === "fixed-duration" ? request.departure : request.returning;
-    if (epochDay(dates.through) - epochDay(dates.from) < 62) return request;
+    if (epochDay(dates.through) - epochDay(dates.from) < MAX_PASSIVE_CALENDAR_DAYS) return request;
   } catch {
     // The private request is never logged, including on decode errors.
   }
 }
 
-export function calendarFromBody(request, body, observedAtMs, requireTerminal = false) {
+export function calendarFromBody(request, body, observedAtMs, requireTerminal = false, onFailure, headers) {
   const seen = new Set();
   let terminal = false;
   const result = parseCalendarResponse(request, {
@@ -51,9 +51,13 @@ export function calendarFromBody(request, body, observedAtMs, requireTerminal = 
     onTerminal: () => {
       terminal = true;
     },
+    headers,
   });
+  if (result.status !== "complete" && result.status !== "partial" && result.status !== "empty") {
+    onFailure?.(result);
+    return;
+  }
   if (requireTerminal && !terminal) return;
-  if (result.status !== "complete" && result.status !== "partial" && result.status !== "empty") return;
   const dates = request.mode === "fixed-duration" ? request.departure : request.returning;
   const expected = epochDay(dates.through) - epochDay(dates.from) + 1;
   const status = seen.size === expected ? result.status : "partial";
@@ -96,15 +100,35 @@ async function collect(db, currency) {
     });
   }
 
+  function recordRestriction(request, failure, checkedAtMs, elapsedMs) {
+    if (failure.status === "rate-limited" || (failure.status === "unavailable" && failure.reason === "access-required"))
+      store.calendar.record(provider, request, failure, { source: "live", checkedAtMs, elapsedMs });
+  }
+
   async function saveBody(row, text, elapsedMs, report, requireTerminal = false) {
     const request = await row.request;
     if (!request) return;
     const checkedAtMs = Date.now();
     const observedAtMs = Math.min(checkedAtMs, Math.round(row.wall * 1000) + elapsedMs);
-    const parsed = calendarFromBody(request, text, observedAtMs, requireTerminal);
+    let failure;
+    const parsed = calendarFromBody(
+      request,
+      text,
+      observedAtMs,
+      requireTerminal,
+      (result) => {
+        failure = result;
+        recordRestriction(request, result, checkedAtMs, elapsedMs);
+      },
+      row.retryAfter,
+    );
     if (!parsed || (requireTerminal && parsed.response.status === "partial")) {
       console.log(
-        JSON.stringify({ ...report, outcome: requireTerminal ? "aborted-before-complete-calendar" : "invalid-body" }),
+        JSON.stringify({
+          ...report,
+          outcome: failure?.status ?? (requireTerminal ? "aborted-before-complete-calendar" : "invalid-body"),
+          reason: failure?.reason,
+        }),
       );
       return;
     }
@@ -247,11 +271,7 @@ async function collect(db, currency) {
       }
       if (row.status !== 200) {
         const failure = parseCalendarResponse(request, { status: row.status, body: "", headers: row.retryAfter });
-        if (
-          failure.status === "rate-limited" ||
-          (failure.status === "unavailable" && failure.reason === "access-required")
-        )
-          store.calendar.record(provider, request, failure, { source: "live", checkedAtMs: Date.now(), elapsedMs: 0 });
+        recordRestriction(request, failure, Date.now(), elapsedMs);
         console.log(JSON.stringify({ ...report, outcome: failure.status }));
         return;
       }
