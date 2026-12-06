@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { DashboardState } from "../dashboard/state.ts";
+import { calendarFromBody, calendarRequestFromForm } from "../examples/passive-calendar.mjs";
+import { epochDay } from "../src/flights/calendar/model.ts";
+
+test("passive calendar preserves exact 12-night pairs, coverage and dashboard history", () => {
+  const capture = JSON.parse(readFileSync(new URL("../examples/roundtrip-calendar-prices.json", import.meta.url)));
+  const side = (code) => [[[code, 0]]];
+  const search = [];
+  search[5] = 1;
+  search[6] = [1, 0, 0, 0];
+  search[13] = [
+    [side("OKC"), side("DGO")],
+    [side("DGO"), side("OKC")],
+  ];
+  const departure = ["2027-04-01", "2027-05-31"];
+  const form = (nights) =>
+    new URLSearchParams({
+      "f.req": JSON.stringify([null, JSON.stringify([null, search, departure, null, nights])]),
+    }).toString();
+  const request = calendarRequestFromForm(form([12, 12]), "USD");
+  assert.equal(request.nights, 12);
+  assert.equal(calendarRequestFromForm(form([11, 12]), "USD"), undefined);
+  assert.equal(calendarRequestFromForm(form([12, 12]), "EUR"), undefined);
+  const body = (rows) =>
+    JSON.stringify([["wrb.fr", null, JSON.stringify([null, rows.map(([d, r, p]) => [d, r, [[null, p]]])])]]);
+  const complete = calendarFromBody(request, body(capture.rows), capture.observedAtMs);
+  assert.equal(complete.response.status, "complete");
+  assert.equal(complete.covered, 61);
+  for (const { departureDate, returnDate } of complete.response.quotes)
+    assert.equal(epochDay(returnDate) - epochDay(departureDate), 12);
+  assert.equal(calendarFromBody(request, body(capture.rows.slice(1)), capture.observedAtMs).response.status, "partial");
+  assert.equal(
+    calendarFromBody(calendarRequestFromForm(form([11, 11]), "USD"), body(capture.rows), capture.observedAtMs),
+    undefined,
+  );
+  const dir = mkdtempSync(join(tmpdir(), "passive-calendar-test-"));
+  const state = new DashboardState(join(dir, "test.sqlite"), true, () => capture.observedAtMs + 1000, true);
+  try {
+    const seed = state.store.watches.list().find((watch) => watch.destination === "ZQN");
+    const watch = state.store.watches.save({ ...seed, id: "okc-dgo", destination: "DGO" });
+    // Fixture-only database exercises the live observation branch without touching real histories.
+    state.store.calendar.record("google-flights-passive", request, complete.response, {
+      source: "live",
+      checkedAtMs: capture.observedAtMs + 1000,
+      elapsedMs: 300,
+    });
+    const prices = state.snapshot(watch.id, departure[0], {
+      departureDate: "2027-04-25",
+      returnDate: "2027-05-07",
+    }).prices;
+    assert.ok(prices.cells.some((cell) => cell.source === "live" && cell.nights === 12 && cell.fare === 76_500));
+    assert.equal(prices.history[0].checkedAtMs, capture.observedAtMs);
+    assert.equal(prices.history[0].source, "live");
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

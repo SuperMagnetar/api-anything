@@ -831,3 +831,57 @@ This review made no live fare requests. Google Flights exact-date operations
 remain installed and the current dashboard still uses its offline fixture
 provider. The Ignav pilot would validate data flow, while recurring monitoring
 still requires a sustainable no-cost source or provider agreement.
+
+### Passive calendar collection from interactive Chromium
+
+The operator can collect the result of their own calendar browsing without
+exporting a HAR. Start a dedicated signed-out Chromium profile with exactly
+one tab and loopback DevTools, then start the observer as the same OS user.
+
+```sh
+profile="$(mktemp -d)"
+chromium --no-first-run --no-default-browser-check \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port=9223 \
+  --user-data-dir="$profile" about:blank
+```
+
+In a separate shell, point the observer at the same database as Fare Atlas.
+
+```sh
+API_ANYTHING_CDP=http://127.0.0.1:9223 node --import tsx \
+  examples/passive-calendar.mjs /private/path/flights.sqlite USD
+```
+
+Use the attached tab manually and keep the Google Flights currency set to USD.
+Currency is operator-attested because the validated requests omit it. The
+observer accepts the validated airport-to-airport, one-adult economy layouts,
+with equal duration bounds or a fixed departure and explicit return range.
+It rejects metro identifiers, multi-airport legs and unsupported party or cabin
+settings. It takes the actual date pairs from the response and verifies their
+difference in calendar days. A departure on April 25 and return on May 7 is
+12 nights. Tests and the local captures corroborate the mapping.
+
+The observer uses the existing loopback endpoint validator and attach lock.
+It observes only matched requests from the Flights page in the attached tab,
+waits for Chromium's `loadingFinished` event, and then asks DevTools for the
+buffered response. It never navigates, intercepts, retries or sends site
+requests. Browser-cached responses are skipped. Raw URLs, bodies, headers
+and credentials are never written to logs or SQLite. The output includes
+only completion status, protocol, byte count, timing and coverage. A loading
+failure after HTTP 200 can thus be distinguished from a completed body and
+from a completed response with missing dates. Earlier cancellations cannot
+be diagnosed retroactively from an already-rendered calendar.
+
+Normalized observations use provider `google-flights-passive` and provenance
+`live`, with the browser-observed response time. Open the matching watch in
+Fare Atlas, navigate the heatmap to the captured dates, and select a date pair
+for history. Refresh the dashboard after browsing. Fixture and imported
+histories remain separate. Collection does not run comparison jobs or enable
+scheduled monitoring. Keep the DevTools port local and stop the observer
+when finished.
+
+Focused offline check:
+
+```sh
+node --import tsx --test test/passive-calendar.test.mjs test/native-calendar.test.ts test/calendar-flights.test.ts
+```
