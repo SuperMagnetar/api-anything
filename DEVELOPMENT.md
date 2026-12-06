@@ -1391,11 +1391,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now fare-atlas-monitor.service
 ```
 
-Start or restart the dashboard process on port 8788 under its existing
-account with its existing database and add `--scheduler-controls`:
+Install the dashboard unit after releasing port 8788 from any previous
+dashboard process. This unit opens the same database in normal mode and
+enables scheduler controls.
 
 ```sh
-sudo -u api /usr/bin/node --import tsx dashboard/main.ts --db "$DB" --port 8788 --scheduler-controls
+sudo install -m 0644 deploy/fare-atlas-dashboard.service /etc/systemd/system/fare-atlas-dashboard.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now fare-atlas-dashboard.service
 ```
 
 In **Search queue → Monitoring**, select **Start monitoring** and confirm.
@@ -1442,3 +1445,35 @@ preferred destinations now have a completed live window, alongside the
 prior Queenstown and Munich pilot. SQLite quick check passed. The
 operational scheduler finished stopped with zero in-flight attempts, and
 the systemd unit was left uninstalled.
+
+
+#### Deployment verification
+
+The December 6 deployment replaced the manually launched demo dashboard on
+port 8788 with `fare-atlas-dashboard.service`. Both Fare Atlas units are
+enabled at boot and load the same database path from
+`/etc/fare-atlas/monitor.env`. Normal mode hides synthetic demo records
+while retaining them in SQLite. The original database, dashboard arguments
+and environment, and copies of the installed units are backed up in
+`/home/api/.local/state/fare-atlas/backups/deploy-ggYDc0Pt/`.
+
+Both services were restarted with monitoring stopped. The scheduler
+journal recorded stopped mode and the configured request limits at startup.
+The dashboard returned to loopback port 8788 with monitoring controls
+enabled. SQLite integrity passed, and comparison with the backup confirmed
+that observations, watches, jobs, settings, attempt history, and cooldowns
+were preserved. There were zero in-flight attempts. The API Anything
+service continued running throughout.
+
+Monitor service startup and scheduler transitions with:
+
+```sh
+sudo systemctl status fare-atlas-monitor.service fare-atlas-dashboard.service
+sudo journalctl -u fare-atlas-monitor.service -u fare-atlas-dashboard.service -f
+```
+
+The production Start button was left untouched. Start, Pause, Stop, and
+Start being disabled during a cooldown were tested against an isolated
+localhost dashboard. A service restart verified stopped-mode persistence.
+A full VM reboot and live browser failure were outside this deployment
+validation.

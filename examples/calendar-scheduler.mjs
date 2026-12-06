@@ -239,10 +239,16 @@ async function main(file, command, args) {
       }));
     if (values.window && !plans(Date.now()).every((work) => work.request))
       throw new Error("The selected date and duration must match a planned window for each pilot watch.");
+    let lastReportedMode;
     let attempted = 0;
     let providerFailures = 0;
     while (!interrupted && (service || (state.mode() === "running" && (command === "start" || attempted < max)))) {
-      if (state.mode() !== "running") {
+      const mode = state.mode();
+      if (service && mode !== lastReportedMode) {
+        console.log(JSON.stringify({ event: "scheduler-mode", mode, limits: schedulerLimits }));
+        lastReportedMode = mode;
+      }
+      if (mode !== "running") {
         await browser.close();
         providerFailures = 0;
         await sleep(2000);

@@ -390,3 +390,35 @@ test("monitoring controls require an online service, honor same-origin checks an
   }
   assert.equal((await post("/api/scheduler", { mode: "stopped" })).status, 200);
 });
+
+test("Chromium operates all three monitoring controls on a local dashboard without a worker", async (t) => {
+  const executablePath = browserChoice()?.bin;
+  if (!executablePath) return t.skip("Chromium is unavailable");
+  const { url, file, state } = await fixture(t, false, true);
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  db.prepare("UPDATE calendar_scheduler_service SET heartbeat_ms=? WHERE id=1").run(state.clock());
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route("**/*", (route) => (route.request().url().startsWith(url) ? route.continue() : route.abort()));
+    await page.goto(`${url}/#queue`);
+    const start = page.getByRole("button", { name: "Start monitoring" });
+    const pause = page.getByRole("button", { name: "Pause", exact: true });
+    const stop = page.getByRole("button", { name: "Stop", exact: true });
+    page.once("dialog", (dialog) => dialog.accept());
+    await start.click();
+    await pause.click();
+    await page.getByText("paused · Service online", { exact: true }).waitFor();
+    await stop.click();
+    await page.getByText("stopped · Service online", { exact: true }).waitFor();
+    state.store.holdProvider("google-flights-passive", 60_000, state.clock());
+    await page.reload();
+    await start.waitFor();
+    assert.equal(await start.isDisabled(), true);
+    assert.equal(state.scheduler().mode, "stopped");
+    assert.deepEqual(state.scheduler().recent, []);
+  } finally {
+    await browser.close();
+  }
+});

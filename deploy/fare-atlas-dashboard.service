@@ -1,0 +1,17 @@
+[Unit]
+Description=Fare Atlas dashboard
+ConditionPathExists=/etc/fare-atlas/monitor.env
+
+[Service]
+Type=simple
+User=api
+Group=api
+WorkingDirectory=/opt/api-anything
+EnvironmentFile=/etc/fare-atlas/monitor.env
+ExecStart=/usr/bin/node --import tsx /opt/api-anything/dashboard/main.ts --db ${FARE_ATLAS_DB} --port 8788 --scheduler-controls
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
