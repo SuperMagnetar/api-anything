@@ -1103,3 +1103,46 @@ data was reconstructed from a stale screen. A local Chromium fixture verified
 date and rounded-price extraction, and regressions exercise attribution,
 deduplication, precision, and partial and complete queue coverage. No new
 external requests or independent route initiation occurred during this work.
+
+#### Guarded browser discovery driver
+
+`examples/calendar-browser-discovery.mjs` is an explicit, one-window driver.
+It requires a fresh, signed-out, dedicated Chromium profile at
+`about:blank`, loopback CDP, and the existing passive collector attached to
+the same tab and Fare Atlas database. Start Chromium and the collector as
+documented above, then run:
+
+```sh
+API_ANYTHING_CDP=http://127.0.0.1:9223 node --import tsx \
+  examples/calendar-browser-discovery.mjs /private/path/flights.sqlite \
+  okc-zqn 2027-04-01 2027-05-31 11
+```
+
+The driver checks the selected watch, provider lock, pacing and cooldowns,
+then creates or reuses a passive job. It uses visible airport suggestions,
+passenger, cabin and currency controls, and the calendar's duration and month
+buttons. The existing collector owns response validation, network and DOM
+capture, and SQLite writes. The driver waits for queue completion and leaves
+incomplete or cancelled work pending. The current collector supports
+fixed-duration economy searches for one adult in USD.
+
+Before navigation, the driver installs a tab request guard and checks
+machine-readable rules for each origin it may use. The document flow is
+limited to the public landing page and a recognized same-page locale
+redirect. The guard checks every admitted resource or request URL, bounds
+supporting resource and autocomplete traffic, and can admit at most one
+browser-generated calendar POST that overlaps the requested job and fits the
+watch's booking horizon. Unexpected navigation and access or rate stops
+end the attempt. The pilot contains no direct request replay or retries.
+
+A local Chromium fixture verified independently selecting OKC–ZQN, setting
+the trip controls and moving to April 2027, then changing the same page to
+OKC–MUC, 13 nights and May 2027. Local fixture requests did not reach any
+external site. Fresh signed-out Google landing probes for the 11-night
+April–May Queenstown pilot reached the origin editor on one run, but no
+selectable OKC suggestion appeared and no autocomplete or calendar POST
+was admitted. Other runs stopped when navigation left the guarded landing
+flow or the expected controls were unavailable. No new price rows were
+stored. Job 58 remains queued. This is a bounded driver with verified local
+interactions. Independent live route setup and a live Munich result remain
+unverified. No scheduled worker was enabled.
