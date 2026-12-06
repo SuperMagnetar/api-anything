@@ -2,6 +2,7 @@
 import { statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { attachEndpoint, attachLock } from "../src/attach.ts";
+import { retryAfter } from "../src/classify.ts";
 import { calendarRequestSchema, epochDay, MAX_PASSIVE_CALENDAR_DAYS } from "../src/flights/calendar/model.ts";
 import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
 import { FlightStore } from "../src/flights/storage.ts";
@@ -46,6 +47,7 @@ export function calendarFromBody(request, body, observedAtMs, requireTerminal = 
   const seen = new Set();
   let terminal = false;
   let rpcFailure;
+  let rpcCode;
   const result = parseCalendarResponse(request, {
     status: 200,
     body,
@@ -54,15 +56,16 @@ export function calendarFromBody(request, body, observedAtMs, requireTerminal = 
       terminal = true;
     },
     headers,
-    onRpcFailure: (failure) => {
+    onRpcFailure: (failure, code) => {
       rpcFailure = failure;
+      rpcCode = code;
     },
   });
   if (result.status !== "complete" && result.status !== "partial" && result.status !== "empty") {
-    onFailure?.(result);
+    onFailure?.(result, rpcCode);
     return;
   }
-  if (rpcFailure) onFailure?.(rpcFailure);
+  if (rpcFailure) onFailure?.(rpcFailure, rpcCode);
   if (requireTerminal && !terminal) return;
   const dates = request.mode === "fixed-duration" ? request.departure : request.returning;
   const expected = epochDay(dates.through) - epochDay(dates.from) + 1;
@@ -75,6 +78,17 @@ export function calendarFromBody(request, body, observedAtMs, requireTerminal = 
     terminal,
     expected,
   };
+}
+
+export function recordCalendarFailure(store, request, failure, checkedAtMs, elapsedMs, rpcCode, headers = {}) {
+  if (failure.reason === "provider-error" && rpcCode === 13)
+    store.holdProvider(provider, Math.max(600_000, Math.round(retryAfter(headers).ms ?? 0)), checkedAtMs);
+  if (
+    failure.status === "rate-limited" ||
+    (failure.status === "unavailable" && failure.reason === "access-required") ||
+    (failure.reason === "provider-error" && rpcCode !== undefined)
+  )
+    store.calendar.record(provider, request, failure, { source: "live", checkedAtMs, elapsedMs });
 }
 
 async function collect(db, currency) {
@@ -106,11 +120,6 @@ async function collect(db, currency) {
       pending.set(id, { resolve, reject, timer });
       socket.send(JSON.stringify({ id, method, params, sessionId }));
     });
-  }
-
-  function recordRestriction(request, failure, checkedAtMs, elapsedMs) {
-    if (failure.status === "rate-limited" || (failure.status === "unavailable" && failure.reason === "access-required"))
-      store.calendar.record(provider, request, failure, { source: "live", checkedAtMs, elapsedMs });
   }
 
   const snapshot = () =>
@@ -151,14 +160,16 @@ async function collect(db, currency) {
     const checkedAtMs = Date.now();
     const observedAtMs = Math.min(checkedAtMs, Math.round(row.wall * 1000) + elapsedMs);
     let failure;
+    let rpcCode;
     const parsed = calendarFromBody(
       request,
       text,
       observedAtMs,
       false,
-      (result) => {
+      (result, code) => {
         failure = result;
-        recordRestriction(request, result, checkedAtMs, elapsedMs);
+        rpcCode = code;
+        recordCalendarFailure(store, request, result, checkedAtMs, elapsedMs, code, row.retryAfter);
       },
       row.retryAfter,
     );
@@ -168,6 +179,8 @@ async function collect(db, currency) {
           ...report,
           outcome: failure?.status ?? (requireTerminal ? "aborted-before-complete-calendar" : "invalid-body"),
           reason: failure?.reason,
+          rpcCode,
+          elapsedMs,
         }),
       );
       if (requireTerminal && parsed && !failure) await saveDomFallback(row, parsed.response.quotes, elapsedMs);
@@ -188,6 +201,8 @@ async function collect(db, currency) {
         prices: response.quotes?.length ?? 0,
         nights: request.nights,
         elapsedMs,
+        rpcCode,
+        reason: failure?.reason,
       }),
     );
   }
@@ -319,7 +334,7 @@ async function collect(db, currency) {
       }
       if (row.status !== 200) {
         const failure = parseCalendarResponse(request, { status: row.status, body: "", headers: row.retryAfter });
-        recordRestriction(request, failure, Date.now(), elapsedMs);
+        recordCalendarFailure(store, request, failure, Date.now(), elapsedMs);
         console.log(JSON.stringify({ ...report, outcome: failure.status }));
         return;
       }

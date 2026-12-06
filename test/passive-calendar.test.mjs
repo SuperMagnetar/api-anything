@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { heatmap } from "../dashboard/public/charts.js";
 import { DashboardState } from "../dashboard/state.ts";
-import { calendarFromBody, calendarRequestFromForm } from "../examples/passive-calendar.mjs";
+import { calendarFromBody, calendarRequestFromForm, recordCalendarFailure } from "../examples/passive-calendar.mjs";
 import { calendarFromDom } from "../examples/passive-calendar-dom.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
+import { FlightStore } from "../src/flights/storage.ts";
 
 test("passive calendar preserves exact 12-night pairs, coverage and dashboard history", () => {
   const capture = JSON.parse(readFileSync(new URL("../examples/roundtrip-calendar-prices.json", import.meta.url)));
@@ -247,5 +248,50 @@ test("DOM fallback needs fresh, corroborated prices and preserves precision and 
   } finally {
     state.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a typed internal RPC failure on HTTP 200 sets a persistent provider hold", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "calendar-rpc-failure-"));
+  const file = join(dir, "calendar.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const request = {
+    origin: "OKC",
+    destination: "ZQN",
+    nights: 12,
+    adults: 1,
+    cabin: "economy",
+    currency: "USD",
+    mode: "fixed-duration",
+    departure: { from: "2027-04-01", through: "2027-04-01" },
+  };
+  const failure = JSON.stringify([
+    ["wrb.fr", null, null, null, null, [13, null, [["type.googleapis.com/travel.frontend.flights.ErrorResponse", []]]]],
+  ]);
+  const now = Date.parse("2027-01-01T12:00Z");
+  const provider = "google-flights-passive";
+  const store = new FlightStore(file);
+  try {
+    const parsed = calendarFromBody(request, failure, now, false, (status, code) => {
+      assert.equal(code, 13);
+      assert.deepEqual(status, { status: "transient-failure", reason: "provider-error" });
+      recordCalendarFailure(store, request, status, now, 200, code);
+      assert.equal(store.providerTiming(provider).cooldownUntilMs, now + 600_000);
+      recordCalendarFailure(store, request, status, now, 200, code, { "retry-after": "720" });
+    });
+    assert.equal(parsed, undefined);
+  } finally {
+    store.close();
+  }
+  const reopened = new FlightStore(file);
+  try {
+    assert.equal(reopened.providerTiming(provider).cooldownUntilMs, now + 720_000);
+    assert.equal(reopened.providerTiming(provider).lastCheckedAtMs, now);
+    assert.deepEqual(
+      reopened.calendar.history(provider, request, { departureDate: "2027-04-01", returnDate: "2027-04-13" }),
+      [],
+    );
+  } finally {
+    reopened.close();
   }
 });

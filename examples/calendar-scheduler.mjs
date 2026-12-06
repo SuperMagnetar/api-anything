@@ -161,9 +161,11 @@ class BrowserRun {
         .flatMap((line) => {
           if (!line.startsWith("{")) return [];
           try {
-            const { outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs } =
+            const { outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs, rpcCode } =
               JSON.parse(line);
-            return outcome ? [{ outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs }] : [];
+            return outcome
+              ? [{ outcome, status, protocol, transport, reason, runId, covered, prices, elapsedMs, rpcCode }]
+              : [];
           } catch {
             return [];
           }

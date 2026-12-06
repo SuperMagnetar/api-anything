@@ -42,7 +42,7 @@ export function parseCalendarResponse(
     minorUnitsPerMajor?: number;
     onDate?: (date: string) => void;
     onTerminal?: () => void;
-    onRpcFailure?: (failure: CalendarResponse) => void;
+    onRpcFailure?: (failure: CalendarResponse, code: number) => void;
   },
 ): CalendarResponse {
   const request = calendarRequestSchema.parse(input);
@@ -78,11 +78,15 @@ export function parseCalendarResponse(
       }
       if (rpcId !== undefined ? entry[1] !== rpcId : entry[1] != null && entry[1] !== "GetCalendarPicker") continue;
       const code = Array.isArray(entry[5]) ? entry[5][0] : undefined;
-      if (entry[2] == null && typeof code === "number" && code !== 0) {
-        if (code === 8) return rate(headers);
-        if (code === 7 || code === 16) return { status: "unavailable", reason: "access-required" } as const;
+      if (entry[2] == null && Number.isSafeInteger(code) && code > 0) {
+        if (code === 8 || code === 7 || code === 16) {
+          const restriction =
+            code === 8 ? rate(headers) : ({ status: "unavailable", reason: "access-required" } as const);
+          onRpcFailure?.(restriction, code);
+          return restriction;
+        }
         failure = code === 1 ? { status: "cancelled" } : { status: "transient-failure", reason: "provider-error" };
-        onRpcFailure?.(failure);
+        onRpcFailure?.(failure, code);
         continue;
       }
       let payload: unknown;

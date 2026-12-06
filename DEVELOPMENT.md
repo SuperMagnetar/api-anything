@@ -1620,3 +1620,71 @@ The live limit and gap were unchanged during verification. Both Fare
 Atlas units resumed their prior state, and row comparison against the
 backup found no deployment changes to scheduler counters, queued work,
 prices, watches, or cooldowns.
+
+### Chromium streaming EOF fix and provider error backoff
+
+The deployed monitor was selecting `/usr/bin/chromium`. Its running
+executable was `/usr/lib/chromium/chromium`, Debian Chromium 156.0.8078.129.
+[Playwright issue 42742](https://github.com/microsoft/playwright/issues/42742)
+and [its regression test](https://github.com/microsoft/playwright/pull/43830)
+describe a no-store Fetch stream reaching EOF in the renderer while
+Chromium reports `net::ERR_ABORTED` and loses the DevTools response body.
+[Chromium change 8508456](https://chromium-review.googlesource.com/c/chromium/src/+/8508456)
+was merged and first shipped in 157.0.8090.0.
+
+The local probe used Playwright 1.63.0, headed Chromium on Xvfb, and a
+loopback HTTP server. It waited for the page to read each chunk before
+sending the next chunk or EOF. The page read the complete payload in
+every trial.
+
+| Browser | CDP finished | CDP aborted | Host-readable body |
+| --- | ---: | ---: | ---: |
+| Debian Chromium 156.0.8078.129 | 0/36 | 36/36 | 0/36 |
+| Chrome for Testing 158.0.8127.107 | 36/36 | 0/36 | 36/36 |
+
+The replacement is the official Linux x64
+[Chrome for Testing archive](https://googlechromelabs.github.io/chrome-for-testing/).
+Its downloaded ZIP had SHA-256
+`6cd5523dce2a8fe69e1578f36602afcee2ddda3d89ca8030abe25d60929353f7`.
+It also started successfully as the service account with the scheduler's
+normal headed flags and sandbox enabled. To reproduce locally:
+
+```sh
+xvfb-run -a node examples/chromium-stream-probe.mjs /usr/bin/chromium 36
+xvfb-run -a node examples/chromium-stream-probe.mjs /opt/fare-atlas/browsers/chrome-for-testing-158.0.8127.107/chrome 36
+```
+
+The monitor uses the pinned binary via
+`/etc/systemd/system/fare-atlas-monitor.service.d/30-browser.conf`.
+The Debian package stays installed. To roll back only Fare Atlas's
+browser selection:
+
+```sh
+sudo mv /etc/systemd/system/fare-atlas-monitor.service.d/30-browser.conf /etc/fare-atlas/30-browser.conf.disabled
+sudo systemctl daemon-reload
+sudo systemctl restart fare-atlas-monitor.service
+```
+
+[Fli issue 276](https://github.com/punitarani/fli/issues/276) reports a
+small HTTP 200 reply containing a null `wrb.fr` payload and a typed RPC
+status 13, which its exact-date search misreported as an empty result.
+Our earlier 363-byte replies reached the collector, and the classified
+one was already treated as a provider error. The retained diagnostics
+do not contain its numeric code or envelope type. A metadata-only scan
+of the local HARs found 62 HTTP 200 picker bodies and no matching RPC
+error envelopes. These observations do not establish an exact match
+to Fli's payload. A readable provider error remains separate from the
+browser's stream completion bug.
+
+The collector now records structured failure outcomes and their numeric
+RPC status in sanitized diagnostics. Code 13 remains a provider error
+and starts a persistent hold of at least ten minutes, extended by any
+longer Retry-After. Existing rate-limit and access-denial classifications
+still apply, and errors cannot satisfy discovery coverage. Existing
+budgets, observations, and the streaming recovery path remain in place.
+
+Deployment waited for the active 64-attempt rolling budget to fill and
+for the current operation to finish. Only the Fare Atlas monitor was
+restarted. The pre-deployment SQLite and systemd configuration backup is
+`/home/api/.local/state/fare-atlas/backups/chromium-158-6Gm2tdvQ/`.
+No live airfare requests were added for browser verification.
