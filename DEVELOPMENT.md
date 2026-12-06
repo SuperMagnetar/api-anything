@@ -961,3 +961,26 @@ do not enqueue verification.
 The running database pilot completed job 53 with observation 75 from the
 user's earlier browsing. It linked 61 prices for 61 dates, zero missing, at
 12 nights. A second submission reused job 53.
+
+#### Bounded calendar control probe
+
+A one-click diagnostic used the already open public `/travel/flights` landing
+tab, with OKC–ZQN selected and the calendar visible. Before the click, the
+probe fetched the current crawler instructions, verified that the landing
+path and calendar RPC had no matching disallow rule, and confirmed that
+`/travel/flights/search` was disallowed. It checked that the attached tab had
+no controlling service worker and that the provider was outside cooldown. A
+temporary CDP request guard rejected document navigations and allowed at most
+one matching, same-origin calendar POST emitted by the browser. The guard
+checked watch eligibility and queued the window before releasing the POST. It did not construct or
+replay the RPC.
+
+One click on the visible Previous control generated a request for August
+1–31, 2027, 11 nights, OKC–ZQN, one adult, economy, USD. The guard admitted one
+POST and observed HTTP 200. The independent collector reported HTTP/3 and a
+cancellation after the headers. No new calendar run or price rows were
+stored. Live discovery job 54 remains `queued` with `awaiting-browser`.
+The prior genuine run 75 and complete job 53 are unchanged. The diagnostic
+detached after the single attempt, with no retry. This exercised one calendar
+action on a preconfigured route and did not establish independent route
+setup or reliable response completion. No discovery worker was enabled.
