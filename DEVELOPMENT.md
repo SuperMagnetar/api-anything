@@ -1521,3 +1521,35 @@ requests. Both paths shared the same Chromium process. These timings
 measure local UI work with the external pacing delays excluded. Live
 completion rates and response times for the retained driver still need a
 bounded pilot. The currently running services were left in place.
+
+#### Route-session deployment
+
+Deployed `f7136f2` on December 6, 2026. Only the Fare Atlas monitor and
+dashboard services were restarted. The original SQLite database and
+systemd configuration are backed up at
+`/home/api/.local/state/fare-atlas/backups/route-session-xxSCiand/`.
+SQLite integrity and row-level comparisons verified that genuine
+observations, watch settings, queued jobs, monitoring and attempt state,
+and provider cooldowns were preserved.
+
+Enabled retained sessions through **Settings → Monitoring limits** and
+verified the setting persisted after reloading the dashboard. The worker
+remained in its existing running mode, subject to 24 attempts per rolling
+day and the 180-second minimum interval. The journal records the worker's
+configuration at startup. The saved route-session opt-in took effect
+through SQLite after that startup.
+
+At deployment, the rolling window already contained 26 attempts from
+prior operation and bounded pilots. There was no budget for a live
+route-session test before December 7 at 15:30:40 UTC. A compatible route
+and sufficient remaining budget are also needed for a comparable
+multi-window pilot. No new calendar request was made during deployment.
+
+The pre-deployment live baseline for that mixed workload was 19 admitted
+calendar requests, 102 airport lookups, 39 airport metadata requests,
+36 document requests, and 20 recorded policy checks. Twelve jobs completed
+from a live attempt, and attempt logs recorded coverage of 829 of 1,483
+requested dates. Attempts with an admitted calendar request averaged
+25.40 seconds overall. This mixed baseline and the localhost benchmark
+above describe different workloads. Live retained-session overhead,
+coverage, and completion time remain unmeasured.
