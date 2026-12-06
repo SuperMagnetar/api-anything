@@ -32,6 +32,13 @@ test("passive calendar preserves exact 12-night pairs, coverage and dashboard hi
   const complete = calendarFromBody(request, body(capture.rows), capture.observedAtMs);
   assert.equal(complete.response.status, "complete");
   assert.equal(complete.covered, 61);
+  const frame = (json) => `${Buffer.byteLength(json) + 2}\n${json}\n`;
+  const streamed = frame(body(capture.rows));
+  const terminal = frame(JSON.stringify([["e", 61]]));
+  assert.equal(calendarFromBody(request, streamed, capture.observedAtMs, true), undefined);
+  assert.equal(calendarFromBody(request, body(capture.rows), capture.observedAtMs, true), undefined);
+  assert.equal(calendarFromBody(request, streamed + terminal, capture.observedAtMs, true).covered, 61);
+  assert.equal(calendarFromBody(request, `${streamed}${terminal}40\n[`, capture.observedAtMs, true), undefined);
   for (const { departureDate, returnDate } of complete.response.quotes)
     assert.equal(epochDay(returnDate) - epochDay(departureDate), 12);
   assert.equal(calendarFromBody(request, body(capture.rows.slice(1)), capture.observedAtMs).response.status, "partial");

@@ -984,3 +984,38 @@ The prior genuine run 75 and complete job 53 are unchanged. The diagnostic
 detached after the single attempt, with no retry. This exercised one calendar
 action on a preconfigured route and did not establish independent route
 setup or reliable response completion. No discovery worker was enabled.
+
+#### Calendar response-completion diagnostic
+
+Set `API_ANYTHING_CALENDAR_TRACE=1` on the passive collector for sanitized
+events covering attach, main-frame commits, request, headers, first data,
+terminal loading status, buffered byte count and body retrieval. Browser
+request IDs, URLs, headers and response contents stay out of the trace.
+With `API_ANYTHING_CALENDAR_STREAM=1`, the observer also uses Chromium's
+read-only resource streaming command. If Chromium reports a cancellation
+after data starts, buffered data can qualify only with intact framing, the
+RPC terminal record and every requested date covered. The ordinary
+`loadingFinished` path still takes precedence on a completed transport.
+
+After pacing, three guarded calendar clicks were attempted in the existing
+signed-out OKC–ZQN landing tab. The July 1–31, 2027, 11-night request was the
+only emitted POST in this series. It received HTTP/3 200 after 1.369 s,
+then delivered 11,676 decoded bytes in 30 chunks. Both CDP sessions saw
+`loadingFailed` with `ERR_ABORTED` at 12.140 s. The guard detached 147 ms later.
+There was no main-frame commit, second admitted request, challenge or rate
+limit. Job 55 is still pending. The other two clicks moved the calendar
+without emitting an eligible calendar request. No new price rows were added.
+
+A localhost control with delayed response chunks completed both with and
+without the same request interception pattern. A deliberate page abort after
+the initial chunk reproduced `loadingFailed`. The streaming diagnostic
+recovered the five bytes delivered before that local abort. The recovery
+regression accepts intact terminal framing and rejects truncated or
+unframed output after an abort. The live evidence rules out
+guard teardown as the immediate cause of the observed failure, but does not
+identify who initiated the abort or rule out an effect of interception.
+Previous passive HTTP/3 observations completed on this browser. A controlled
+calendar HTTP/2 comparison was not performed because this Chromium process
+was already running with QUIC enabled. A separate launch with QUIC disabled
+would require re-establishing the same ordinary route and changing only that
+launch setting. No worker or automatic route setup was enabled.

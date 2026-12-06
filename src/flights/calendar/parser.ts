@@ -31,6 +31,7 @@ export function parseCalendarResponse(
     rpcId,
     minorUnitsPerMajor,
     onDate,
+    onTerminal,
   }: {
     status: number;
     body: string;
@@ -39,6 +40,7 @@ export function parseCalendarResponse(
     rpcId?: string;
     minorUnitsPerMajor?: number;
     onDate?: (date: string) => void;
+    onTerminal?: () => void;
   },
 ): CalendarResponse {
   const request = calendarRequestSchema.parse(input);
@@ -170,6 +172,7 @@ export function parseCalendarResponse(
   }
 
   if (pickerFraming && !terminal) partial = true;
+  if (pickerFraming && terminal && !partial && !failure && recognized) onTerminal?.();
   if (quotes.length)
     return normalizeCalendarResponse(request, { status: partial || failure ? "partial" : "complete", quotes });
   if (failure) return failure;
