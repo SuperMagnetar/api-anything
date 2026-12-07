@@ -225,3 +225,46 @@ test("five actual passive collectors can attach independently to one Chromium", 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an interrupted local response and a killed Chromium can recover", { timeout: 20000 }, async (t) => {
+  if (!process.env.DISPLAY || !browserChoice() || process.getuid?.() === 0)
+    return t.skip("Requires sandboxed Chromium, a non-root user, and Xvfb.");
+  const server = createServer((request, response) => {
+    if (request.url === "/interrupt") request.socket.destroy();
+    else response.end("local recovery");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const host = new BrowserHost();
+  let connection;
+  try {
+    await host.open();
+    connection = await chromium.connectOverCDP(host.endpoint, { noDefaults: true });
+    const page = connection.contexts()[0].pages()[0];
+    await page.goto(origin);
+    assert.equal(
+      await page.evaluate(() =>
+        fetch("/interrupt").then(
+          () => false,
+          () => true,
+        ),
+      ),
+      true,
+    );
+    assert.equal(await page.evaluate(() => fetch("/ok").then((response) => response.text())), "local recovery");
+    const exited = host.chrome.finished;
+    const priorPid = host.chrome.pid;
+    process.kill(priorPid, "SIGKILL");
+    await exited;
+    await connection.close();
+    assert.equal(await host.open(), true);
+    assert.notEqual(host.chrome.pid, priorPid);
+    connection = await chromium.connectOverCDP(host.endpoint, { noDefaults: true });
+    assert.equal(await (await connection.contexts()[0].pages()[0].goto(origin)).text(), "local recovery");
+  } finally {
+    await connection?.close();
+    await host.close();
+  }
+});

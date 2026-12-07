@@ -25,6 +25,7 @@ async function main(file, command, args) {
       max: { type: "string" },
       window: { type: "string" },
       nights: { type: "string" },
+      workers: { type: "string" },
     },
   });
   const service = command === "serve";
@@ -38,6 +39,18 @@ async function main(file, command, args) {
     (command !== "once" || !/^\d{4}-\d{2}-\d{2}$/.test(values.window ?? "") || !Number.isInteger(Number(values.nights)))
   )
     throw new Error("A pilot window requires once --window YYYY-MM-DD --nights N.");
+  const pilotWidth = values.workers === undefined ? undefined : Number(values.workers);
+  if (
+    pilotWidth !== undefined &&
+    (command !== "once" ||
+      values.watch?.length !== 1 ||
+      !values.window ||
+      !Number.isInteger(pilotWidth) ||
+      pilotWidth < 1 ||
+      pilotWidth > 5 ||
+      max !== pilotWidth)
+  )
+    throw new Error("A concurrent pilot requires once, one watch, one window and matching --max and --workers (1–5).");
   if (!statSync(file).isFile()) throw new Error("Select an existing Fare Atlas database.");
   const store = new FlightStore(file);
   const state = new SchedulerState(file);
@@ -108,16 +121,15 @@ async function main(file, command, args) {
     } else state.control("running");
     const seen = new Set();
     const plans = (now) =>
-      state.work(watches(), now).map((work) => ({
-        ...work,
-        ...(values.window
-          ? {
-              request: windows(work.watch, new Date(now).toISOString().slice(0, 10)).find(
-                (request) => request.departure.from === values.window && request.nights === Number(values.nights),
-              ),
-            }
-          : {}),
-      }));
+      state.work(watches(), now).map((work) => {
+        if (!values.window) return work;
+        const cycle = new Date(now).toISOString().slice(0, 10);
+        const calendar = windows(work.watch, cycle);
+        const index = calendar.findIndex(
+          (request) => request.departure.from === values.window && request.nights === Number(values.nights),
+        );
+        return { ...work, cycle, index, request: calendar[index] };
+      });
     if (values.window && !plans(Date.now()).every((work) => work.request))
       throw new Error("The selected date and duration must match a planned window for each pilot watch.");
     const advance = (work, repeat) => {
@@ -245,7 +257,7 @@ async function main(file, command, args) {
       const key = routeKey(work.request);
       if (currentRoute !== key) await closeRoutes();
       currentRoute = key;
-      const width = command === "once" ? 1 : limits.workerCount;
+      const width = command === "once" ? (pilotWidth ?? 1) : limits.workerCount;
       while (browsers.size > width) {
         const [slot, idle] = browsers.entries().next().value;
         await idle.endRoute();
@@ -258,6 +270,7 @@ async function main(file, command, args) {
         const recorded = state.completedWindows(work.watch.id, work.cycle);
         for (let index = work.index + 1; index < rest.length && candidates.length < width; index++) {
           const request = rest[index];
+          if (pilotWidth && request.departure.from !== work.request.departure.from) break;
           if (request.nights < 10 || request.nights > 14 || used.has(request.nights)) break;
           if (request.departure.through < work.request.departure.from) break;
           if (request.departure.from < work.request.departure.from)
@@ -281,7 +294,7 @@ async function main(file, command, args) {
           let current = state.limits();
           while (!interrupted && state.mode() === "running" && !held()) {
             current = state.limits();
-            if (tasks.length >= current.workerCount) break;
+            if (tasks.length >= (pilotWidth ?? current.workerCount)) break;
             const timing = store.providerTiming(provider);
             const delay =
               Math.max(
@@ -292,7 +305,13 @@ async function main(file, command, args) {
             if (delay <= 0) break;
             await sleep(Math.min(delay, 2000));
           }
-          if (interrupted || state.mode() !== "running" || held() || tasks.length >= current.workerCount) break;
+          if (
+            interrupted ||
+            state.mode() !== "running" ||
+            held() ||
+            tasks.length >= (pilotWidth ?? current.workerCount)
+          )
+            break;
           const started = Date.now();
           const slot = picked.request.nights;
           const id = state.begin(picked, started, current.minimumGapMs, slot, current);

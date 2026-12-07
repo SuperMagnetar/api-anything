@@ -77,17 +77,19 @@ export class SchedulerState {
         .all(watchId, cycle)
         .map((row) => [row.window_index, JSON.parse(row.request)]),
     );
-    return (request, index) => {
-      const prior = saved.get(index);
-      return (
-        prior &&
-        ["origin", "destination", "cabin", "adults", "currency", "nights"].every(
-          (key) => prior[key] === request[key],
-        ) &&
-        prior.departure.through === request.departure.through &&
-        prior.departure.from <= request.departure.from
-      );
-    };
+    const refused = this.db
+      .prepare(`
+      SELECT request FROM calendar_scheduler_attempts
+      WHERE watch_id=? AND started_ms>=? AND json_extract(result,'$.failure')='provider-error'
+    `)
+      .all(watchId, Date.parse(cycle))
+      .map((row) => JSON.parse(row.request));
+    const covers = (prior, request) =>
+      prior &&
+      ["origin", "destination", "cabin", "adults", "currency", "nights"].every((key) => prior[key] === request[key]) &&
+      prior.departure.through === request.departure.through &&
+      prior.departure.from <= request.departure.from;
+    return (request, index) => covers(saved.get(index), request) || refused.some((prior) => covers(prior, request));
   }
 
   work(watches, now) {
@@ -259,9 +261,9 @@ export class SchedulerState {
     `)
       .all(jobId, provider, now - dayMs, now);
     const requests = [];
+    const deals = [];
     const targets = watchThresholds(watch, watch.discoveryThresholds);
     for (const row of prices) {
-      if (requests.length >= watch.maxComparisons) break;
       const previous = store.calendar.history(provider, job.request, row, {
         source: "live",
         preciseOnly: true,
@@ -270,6 +272,8 @@ export class SchedulerState {
         limit: 1,
       })[0];
       if (!meetsFareThreshold(row.fare, previous?.indicativeFareMinor, targets)) continue;
+      deals.push(row);
+      if (requests.length >= watch.maxComparisons) continue;
       for (const route of watchComparisonRoutes(watch)) {
         if (route.origin === job.request.origin && route.destination === job.request.destination) continue;
         requests.push(
@@ -282,6 +286,27 @@ export class SchedulerState {
             currency: job.request.currency,
           }),
         );
+      }
+    }
+    if (deals.length) {
+      const insert = this.db.prepare("INSERT OR IGNORE INTO calendar_scheduler_deals VALUES (?,?,?,?,?,?,?,?)");
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const row of deals)
+          insert.run(
+            watch.id,
+            row.runId,
+            jobId,
+            row.departureDate,
+            row.returnDate,
+            row.fare,
+            job.request.currency,
+            now,
+          );
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
       }
     }
     return store.watches.queueComparisons(watch, job.sweep, requests, "live");

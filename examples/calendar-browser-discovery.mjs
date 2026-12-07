@@ -247,6 +247,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
   let phase = "preflight";
   let release;
   let handoff;
+  let blockedNavigation;
   let active = true;
   const target = process.env.FARE_ATLAS_WORKER_TARGET;
   const workerUrl = process.env.FARE_ATLAS_WORKER_URL;
@@ -258,6 +259,24 @@ async function run(file, watchId, from, through, nights, mode, next) {
     (scheduler.prepare("SELECT mode FROM calendar_scheduler WHERE id=1").get()?.mode === "running" &&
       Boolean(scheduler.prepare("SELECT 1 FROM calendar_scheduler_claims WHERE attempt_id=?").get(attemptId)) &&
       !((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()));
+  let releaseUi;
+  const claimUi = async () => {
+    if (!scheduler) return;
+    const due = Date.now() + 45000;
+    while (Date.now() < due && schedulerReady()) {
+      releaseUi = await store.claimProvider("calendar-browser-ui");
+      if (releaseUi) {
+        await page.bringToFront();
+        return;
+      }
+      await page.waitForTimeout(250);
+    }
+    throw new Error("Calendar controls are busy or the scheduler is paused.");
+  };
+  const freeUi = () => {
+    releaseUi?.();
+    releaseUi = undefined;
+  };
   const trace = process.env.API_ANYTHING_CALENDAR_DRIVER_TRACE === "1";
   const report = (entry) => {
     if (trace) console.error(JSON.stringify(entry));
@@ -341,7 +360,11 @@ async function run(file, watchId, from, through, nights, mode, next) {
         hasUiState: url?.searchParams.has("tfu"),
       });
       if (handoff) handoff.navigation = documentKind(url);
-      if (!active || accessReason(url)) stop = refusedNavigation(url);
+      const denied = accessReason(url);
+      if (!active || denied) {
+        blockedNavigation = { kind: documentKind(url), reason: denied ?? "application-idle-session" };
+        stop = refusedNavigation(url);
+      }
     });
     await cdp.send("Page.enable");
     const check = () => {
@@ -369,7 +392,11 @@ async function run(file, watchId, from, through, nights, mode, next) {
         const fail = () => cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
         const url = URL.parse(event.request.url);
         const meta = requestSummary(url, event.request.method, event.resourceType);
-        const decision = (allowed, reason) => report({ event: "request", phase, allowed, reason, ...meta });
+        const decision = (allowed, reason) => {
+          if (!allowed && event.resourceType === "Document" && event.frameId === mainFrame)
+            blockedNavigation = { kind: meta.navigation, reason, redirected: Boolean(event.redirectedRequestId) };
+          report({ event: "request", phase, allowed, reason, ...meta });
+        };
         const document = event.resourceType === "Document";
         const topLevel = document && event.frameId === mainFrame;
         const denied = accessReason(url);
@@ -554,7 +581,11 @@ async function run(file, watchId, from, through, nights, mode, next) {
           await page.waitForURL((url) => documentKind(url) === "route-state-landing", { timeout: 4500 });
           check();
           phase = "open initialized calendar";
-          await departureInput.click({ timeout: 3500 });
+          const priced = page
+            .getByText(/^\d+ (?:day|night) trips?$/)
+            .filter({ visible: true })
+            .first();
+          if (!(await priced.isVisible()) && !sent) await departureInput.click({ timeout: 6000 });
           await page
             .getByText(/^\d+ (?:day|night) trips?$/)
             .filter({ visible: true })
@@ -565,6 +596,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
             });
         },
       );
+    await claimUi();
     await waitForLanding();
     const initialCommit = lastLandingCommit;
     try {
@@ -583,6 +615,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
       await waitForLanding();
       await configure();
     }
+    freeUi();
     const collect = async () => {
       for (let i = 0; i < 120 && !done() && !stop; i++) {
         if ((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()) stop = "Provider entered cooldown.";
@@ -603,6 +636,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
         policyRequests,
         phase,
         handoff,
+        blockedNavigation,
         status: done() ? "complete" : "pending",
         outcome: stop ?? jobState()?.outcome,
       };
@@ -617,6 +651,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
       sent = auxiliary = assets = documents = policyRequests = 0;
       job = undefined;
       phase = "retained preflight";
+      blockedNavigation = undefined;
       if (scheduler) attemptId = Number(work.attemptId);
       check();
       if (await visibleChallenge(page)) {
@@ -660,6 +695,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
       }
       narrow();
       active = true;
+      await claimUi();
       await continueCalendar(
         page,
         browse,
@@ -669,6 +705,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
           phase = step;
         },
       );
+      freeUi();
       result = { ...(await collect()), reusedTab: true };
     }
     return result;
@@ -730,10 +767,12 @@ async function run(file, watchId, from, through, nights, mode, next) {
       policyRequests,
       phase,
       handoff,
+      blockedNavigation,
       status: "stopped",
       outcome: stop ?? String(error.message).split("\n")[0],
     };
   } finally {
+    freeUi();
     // End this dedicated tab while the guard is still attached.
     if (cdp) {
       if (!target && mode === "--missing" && !stop)

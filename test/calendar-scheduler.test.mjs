@@ -111,6 +111,7 @@ test("only genuine precise fares satisfy the discovery job and trigger deduplica
     store.watches.matchPassiveCalendar(run.id);
     assert.deepEqual(store.watches.passiveMissingDates(queued.jobId, request), []);
     assert.equal(state.comparisons(store, watch, queued.jobId, now), 4);
+    assert.equal(schedulerStatus(state.db, now).recentDeals[0].fare, 90000);
     assert.equal(state.comparisons(store, watch, queued.jobId, now), 0);
     assert.deepEqual(
       store.watches
@@ -378,6 +379,22 @@ test("out-of-order window completion survives restart and is skipped once the ea
     assert.equal(reopened.work([watch], now)[0].index, 0);
     reopened.advance(first, now, false);
     assert.equal(reopened.work([watch], now)[0].index, 2);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("a window with a provider error cannot monopolize the destination sweep after restart", (t) => {
+  const { file, watch } = setup(t);
+  const now = Date.parse("2027-02-01T12:00Z");
+  const state = new SchedulerState(file);
+  const first = state.work([watch], now)[0];
+  state.finish(state.begin(first, now), { status: "pending", failure: "provider-error", sent: 1 });
+  state.close();
+  const reopened = new SchedulerState(file);
+  try {
+    assert.equal(reopened.work([watch], now)[0].request.nights, 11);
+    assert.equal(reopened.status().recent[0].result.failure, "provider-error");
   } finally {
     reopened.close();
   }

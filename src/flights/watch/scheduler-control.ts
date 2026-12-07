@@ -49,6 +49,12 @@ export function initScheduler(db: DatabaseSync) {
       attempt_id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, nights INTEGER NOT NULL, job_key TEXT NOT NULL UNIQUE,
       UNIQUE(watch_id, nights)
     );
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_deals (
+      watch_id TEXT NOT NULL, run_id INTEGER NOT NULL, job_id INTEGER NOT NULL,
+      departure_date TEXT NOT NULL, return_date TEXT NOT NULL, fare_minor INTEGER NOT NULL,
+      currency TEXT NOT NULL, detected_ms INTEGER NOT NULL,
+      PRIMARY KEY(watch_id, run_id, departure_date, return_date)
+    );
     CREATE TABLE IF NOT EXISTS calendar_scheduler_window_done (
       watch_id TEXT NOT NULL, cycle TEXT NOT NULL, window_index INTEGER NOT NULL, request TEXT NOT NULL,
       PRIMARY KEY(watch_id, cycle, window_index)
@@ -172,6 +178,7 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
       json_extract(request,'$.departure.through') AS departureThrough,
       COALESCE(json_extract(result,'$.status'),'running') AS status,
       json_extract(result,'$.failure') AS failure,
+      json_extract(result,'$.blockedNavigation.reason') AS navigationReason,
       json_extract(result,'$.coveredDates') AS coveredDates,
       json_array_length(result,'$.missingDates') AS missingDates,
       json_extract(result,'$.elapsedMs') AS elapsedMs
@@ -194,6 +201,14 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
     totals,
     recent,
     upcoming,
+    recentDeals: db
+      .prepare(`
+      SELECT d.watch_id AS watchId, d.job_id AS jobId, d.departure_date AS departureDate,
+        d.return_date AS returnDate, d.fare_minor AS fare, d.currency, d.detected_ms AS detectedAtMs
+      FROM calendar_scheduler_deals d
+      ORDER BY detected_ms DESC, fare_minor LIMIT 10
+    `)
+      .all(),
     activeWorkers: db
       .prepare(`
       SELECT w.slot, w.watch_id AS watchId, w.nights, w.state,

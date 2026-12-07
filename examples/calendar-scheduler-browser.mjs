@@ -108,7 +108,7 @@ export class BrowserHost {
 
   async newTab() {
     const url = `about:blank#fare-atlas-${randomUUID()}`;
-    const { targetId } = await this.devtools((cdp) => cdp.send("Target.createTarget", { url }));
+    const { targetId } = await this.devtools((cdp) => cdp.send("Target.createTarget", { url, background: true }));
     return { url, targetId };
   }
 

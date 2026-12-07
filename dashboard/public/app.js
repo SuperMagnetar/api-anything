@@ -235,6 +235,16 @@ function schedulerPanel() {
     <p>Past 24 hours · ${count(totals.airportLookups ?? 0)} airport lookups · ${count(totals.metadataRequests ?? 0)} airport metadata requests · ${count(totals.assetRequests ?? 0)} assets · ${count(totals.documentRequests ?? 0)} documents · ${count(totals.policyRequests ?? 0)} policy checks · ${count(totals.unmeteredAttempts ?? 0)} attempts with incomplete request counts</p>
     <p>${count(totals.tabStarts ?? 0)} tab setups · ${count(totals.reusedTabs ?? 0)} retained-tab attempts · ${count(totals.browserStarts ?? 0)} Chromium startups${totals.meanSetupMs == null ? "" : ` · ${(totals.meanSetupMs / 1000).toFixed(1)} s mean setup`}</p>
     ${online && scheduler.mode === "running" ? `<p>${next && next > state.now ? `Next attempt no earlier than ${escape(time(next))}` : "Waiting for eligible work"}</p>` : ""}
+    ${
+      scheduler.recentDeals?.length
+        ? `<details><summary>Recorded deals</summary><ul class="list">${scheduler.recentDeals
+            .map(
+              (row) =>
+                `<li><strong>${escape(row.watchId)} · ${money(row.fare, row.currency)}</strong><small>${dateLabel(row.departureDate)}–${dateLabel(row.returnDate)}</small></li>`,
+            )
+            .join("")}</ul></details>`
+        : ""
+    }
     ${scheduler.activeWorkers ? `<p>${scheduler.activeWorkers.length} / ${scheduler.limits.workerCount} calendar workers active</p>` : ""}
     ${scheduler.activeWorkers?.length ? `<ul class="list">${scheduler.activeWorkers.map((worker) => `<li><strong>${escape(worker.watchId)} · ${worker.nights} nights</strong><small>${escape(worker.state)} · ${dateLabel(worker.departureFrom)}–${dateLabel(worker.departureThrough)}</small></li>`).join("")}</ul>` : ""}
     ${
@@ -244,7 +254,7 @@ function schedulerPanel() {
               (row) => `<li><div>
       <strong>${escape(row.destination)} · ${row.nights} nights</strong>
       <small>${dateLabel(row.departureFrom)}–${dateLabel(row.departureThrough)} · ${escape(time(row.startedAtMs))}</small>
-      </div><small>${escape(row.status)}${row.coveredDates == null ? "" : ` · ${row.coveredDates}/${row.coveredDates + row.missingDates} dates`}${row.failure ? ` · ${escape(row.failure)}` : ""}</small></li>`,
+      </div><small>${escape(row.status)}${row.coveredDates == null ? "" : ` · ${row.coveredDates}/${row.coveredDates + row.missingDates} dates`}${row.failure ? ` · ${escape(row.failure)}` : ""}${row.navigationReason ? ` · ${escape(row.navigationReason)}` : ""}</small></li>`,
             )
             .join("")}</ul>`
         : empty("No scheduler attempts recorded.")

@@ -1745,3 +1745,67 @@ measure overlap and response attribution with accelerated fixture
 pacing. Live throughput depends on the configured external gap and
 provider response times. No additional live airfare requests were made,
 and the deployed monitor was left on its running build.
+
+### Operational readiness before the December 8 absence
+
+Backed up the database and service configuration to
+`/home/api/.local/state/fare-atlas/backups/operational-workers-xYO8fXXm/`.
+The service still uses Chrome for Testing 158.0.8127.107.
+[Playwright's browser lifecycle](https://playwright.dev/docs/api/class-browser#browser-event-disconnected),
+[the Chromium stream issue](https://github.com/microsoft/playwright/issues/42742),
+and [Fli's in-band status 13 report](https://github.com/punitarani/fli/issues/276)
+were checked during diagnosis.
+
+The old worker was already paused following an HTTP 200 provider error
+with RPC status 13. Its persistent ten-minute hold had expired before
+bounded testing. The following pilots used the same database, rolling
+caps, request pacing, and guard. Prices are precise network observations.
+
+| Pilot | Attempted | Calendar requests | Jobs fully covered | Requested dates covered | Prices |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Reykjavík, up to two workers, 10–11 nights | 2 | 1 | 1 | 61/122 | 61 |
+| Oslo, up to five workers, 10–14 nights | 5 | 1 | 1 | 61/305 | 59 |
+| Tokyo follow-up, up to two workers, 12–13 nights | 1 | 0 | 0 | 0/61 | 0 |
+
+The two admitted calendar responses completed over HTTP/3. Their measured
+response times were 0.17 and 26.98 seconds, with total job times of 11.93
+and 43.41 seconds. Most failed attempts stopped during airport or calendar
+setup, so this pilot did not establish reliable live concurrency. The
+Tokyo follow-up attempted navigation outside the guarded Flights workflow.
+The driver blocked it and paused monitoring before the second attempt.
+The recorded diagnostic does not identify the attempted URL or establish
+a provider denial. No live retry followed the pause.
+
+A shared browser-control lock now serializes foreground setup and calendar
+interaction while allowing independent response collection. Reopening
+the initialized picker checks whether a priced picker is already open.
+Future guard diagnostics persist the navigation class and rejection
+reason without storing the URL. The scheduler keeps a provider-error
+window out of the remaining sweep so that it cannot monopolize the queue
+after resume. Its pending job and partial coverage remain in SQLite.
+Qualifying genuine observations are recorded as deals independently of
+the comparison cap. On a database copy, a genuine Reykjavík fare at
+$742 triggered SWO, TUL, ICT, and DFW once and persisted its deal record.
+
+Local recovery tests interrupted a loopback connection, killed and
+relaunched Chrome, and killed a network-isolated transient systemd service.
+The restarted worker preserved paused mode, the cooldown and attempt
+history, and recorded its unfinished attempt as interrupted. SQLite
+integrity and the dashboard regression suite passed. This does not
+constitute a VM reboot or a two-week live soak test.
+
+For an attended restart after identifying the blocked navigation, use
+one worker, retained routes, a 180-second gap and a provisional 64-attempt
+daily cap. Deployment preserves the operator's saved 480-attempt cap and
+30-second gap. Review the latest attempt and any cooldown on **Search
+queue → Monitoring** before starting. Provider holds and suspension
+remain enabled. A complete daily sweep is still unverified and several
+watches have budgets below their full window counts. Exact-date
+verification jobs still need a permitted connector.
+
+Both Fare Atlas units are deployed and online with the monitor paused.
+Production Chromium rendered the queue, its idle worker count, and the
+1–5 worker setting. SQLite checks preserved all prior fare observations,
+watches, attempt counters, settings, and cooldowns, and verified 120
+prices in the two new pilot runs. All 32 focused tests passed. GitHub
+push was attempted and authentication was unavailable.
