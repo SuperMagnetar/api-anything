@@ -1868,3 +1868,46 @@ was left paused. The previously recommended single retained worker is
 the conservative configuration for a future attended validation.
 Normal unattended operation remains unverified until the Tokyo
 navigation is understood.
+
+### Deployment and attended validation gate
+
+Deployed `177a7cc` on December 6, 2026. The Fare Atlas monitor
+restarted in paused mode and reported a new heartbeat. The dashboard
+remained online on port 8788 with its scheduler controls enabled. The
+Chrome for Testing executable remains on 158.0.8127.107. The dashboard
+saved one worker, persistent route reuse, 64 attempts per rolling day
+and 180 seconds between attempts.
+
+The SQLite backup and copies of the environment and systemd
+configuration are at
+`/home/api/.local/state/fare-atlas/backups/navigation-deploy-jZRTiJ3M/`.
+Both databases passed integrity checks. A row comparison after the
+restart matched the backup across the unchanged tables, including 5,034
+calendar price rows, 126 calendar runs, 17 watches, 120 jobs, 79
+scheduler attempts and the persistent cooldown record.
+
+Tokyo attempt 79 remains the last live attempt. It stopped during landing
+initialization before sending any fare request. Its retained record still
+lacks the blocked destination and redirect chain. The new diagnostic
+fields apply to subsequent attempts.
+
+At deployment the rolling ledger held 79 attempts and the configured
+64-attempt budget blocked new work until December 7, 2026 at 3:42:10
+p.m. CST. The previous cooldown had expired. On a disposable database
+copy in a private network namespace, the bounded Tokyo command returned
+`status: budget`, kept all 79 attempts and created zero claims. The
+production monitor stayed paused. No live pilot was launched.
+
+All 35 focused regressions passed on the deployed Chrome version. On
+the local fixture, the single-worker and two-worker runs each read ten
+of ten responses under one shared pacer. The route reuse test completed
+five windows with one tab setup and two airport lookups. The fresh-tab
+comparison required five setups and ten lookups for the same five
+windows. These results validate local behavior only.
+
+After the budget opens, the attended validation target is one OKC–NRT
+window for April 1–May 31, 2027, at 12 nights. Inspect the landing
+diagnostics and genuine coverage before moving to a two-worker pilot.
+Both pilots must use the same rolling budget and 180-second gap. Keep
+the monitor paused on another unexpected navigation, access denial,
+challenge or rate limit.
