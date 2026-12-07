@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chromium } from "playwright-core";
-import { configureCalendar, continueCalendar, displayedMonth } from "../examples/calendar-browser-controls.mjs";
+import {
+  configureCalendar,
+  continueCalendar,
+  displayedMonth,
+  reopenInitializedCalendar,
+} from "../examples/calendar-browser-controls.mjs";
 import {
   airportMetadataCodes,
   coversCalendarAnchor,
   documentKind,
   genericRules,
   isAirportLookup,
+  landingDocumentReason,
   matchesCalendar,
   refusedNavigation,
 } from "../examples/calendar-browser-discovery.mjs";
@@ -52,6 +58,65 @@ test("calendar anchor excludes an earlier overlapping prefetch and unsupported n
   const redirect = new URL("https://www.google.com/travel/flights/unsupported?opaque=value");
   assert.equal(documentKind(redirect), "unsupported");
   assert.equal(refusedNavigation(redirect), "Browser access restricted by the Flights unsupported page.");
+});
+
+test("landing document diagnostics distinguish invalid navigation from an exhausted budget", () => {
+  const reason = (path, method = "GET", documents = 2, retained = false) =>
+    landingDocumentReason(new URL(path, "https://www.google.com"), method, documents, retained);
+  assert.equal(reason("/travel/flights?hl=en-US&gl=US&curr=USD", "GET", 1), undefined);
+  assert.equal(reason("/travel/flights"), "application-document-budget");
+  assert.equal(reason("/travel/flights/search"), "application-landing-path");
+  assert.equal(reason("/travel/flights?tfs=opaque"), "application-landing-parameters");
+  assert.equal(reason("/travel/flights?curr=EUR"), "application-landing-parameters");
+  assert.equal(reason("/travel/flights", "POST"), "application-document-method");
+  assert.equal(reason("/travel/flights", "GET", 0, true), "application-retained-document");
+});
+
+test("calendar handoff tolerates asynchronous replacement or a picker that opens itself", async (t) => {
+  const executablePath = browserChoice()?.bin;
+  if (!executablePath) return t.skip("Chromium unavailable");
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route("**/*", (route) => route.abort());
+    const departure = page.locator('#route input[aria-label="Departure"]:visible');
+    const html = `
+      <input aria-label="Departure" onclick="this.dataset.clicked='yes'">
+      <div id="route"><input aria-label="Departure" hidden></div>
+      <div id="priced" hidden>12 day trips</div>
+    `;
+    for (const opensItself of [true, false]) {
+      await page.setContent(html);
+      await page.evaluate((opens) => {
+        setTimeout(() => {
+          const priced = document.getElementById("priced");
+          if (opens) {
+            priced.hidden = false;
+            return;
+          }
+          const route = document.getElementById("route");
+          const replacement = route.querySelector("input").cloneNode();
+          replacement.hidden = false;
+          replacement.onclick = () => {
+            replacement.dataset.clicked = "yes";
+            priced.hidden = false;
+          };
+          route.replaceChildren(replacement);
+        }, 150);
+      }, opensItself);
+      await reopenInitializedCalendar(
+        page,
+        departure,
+        () => {},
+        () => false,
+      );
+      assert.equal(await page.locator("#priced").isVisible(), true);
+      assert.equal(await page.locator('body > input[data-clicked="yes"]').count(), 0);
+      assert.equal(await page.locator('#route input[data-clicked="yes"]').count(), opensItself ? 0 : 1);
+    }
+  } finally {
+    await browser.close();
+  }
 });
 
 test("autocomplete permits only the one observed airport lookup in its own setup phase", () => {

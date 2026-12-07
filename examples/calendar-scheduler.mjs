@@ -12,6 +12,18 @@ export { routeKey };
 const stopProvider =
   /cooldown|rate limit|challenge|consent|sign.in|robots|access|disallow|navigation left|navigation budget|guard failed|service worker|HTTP (?:401|403|429|451|503)/i;
 
+export function calendarSuspension(result) {
+  if (result.collection?.some((row) => row.outcome === "rate-limited")) return "rate-limited";
+  if (result.collection?.some((row) => row.reason === "access-required")) return "access-required";
+  if (!stopProvider.test(result.outcome ?? "")) return;
+  if (
+    /^application-/.test(result.blockedNavigation?.reason ?? "") &&
+    /navigation left|navigation budget/i.test(result.outcome)
+  )
+    return "browser-navigation-guard";
+  return "provider-restriction";
+}
+
 async function main(file, command, args) {
   if (!file || !["status", "start", "serve", "once", "pause", "stop"].includes(command))
     throw new Error(
@@ -166,13 +178,10 @@ async function main(file, command, args) {
         result = { ...result, status: "failed", outcome: String(error.message).split("\n")[0] };
         await browser.endRoute();
       }
-      const rateLimited = result.collection?.some((row) => row.outcome === "rate-limited");
-      const restricted =
-        rateLimited ||
-        stopProvider.test(result.outcome ?? "") ||
-        result.collection?.some((row) => row.reason === "access-required");
-      const classification = rateLimited ? "rate-limited" : result.collection?.findLast((row) => row.reason)?.reason;
-      if (restricted) result.failure = classification ?? "provider-restriction";
+      const suspension = calendarSuspension(result);
+      const classification = result.collection?.findLast((row) => row.reason)?.reason;
+      if (suspension)
+        result.failure = suspension === "provider-restriction" ? (classification ?? suspension) : suspension;
       if (classification || !["cached", "complete"].includes(result.status)) {
         result.failure ??= classification ?? (result.sent ? "incomplete-calendar" : "browser-did-not-collect");
         if (result.jobId) store.watches.notePassiveFailure(result.jobId, result.failure);
@@ -185,12 +194,12 @@ async function main(file, command, args) {
       state.pace(Date.now() + interval);
       state.finish(id, result, values.window ? undefined : work);
       console.log(JSON.stringify({ watchId: work.watch.id, request: work.request, ...result }));
-      if (providerFailures >= 2 || restricted) {
+      if (providerFailures >= 2 || suspension) {
         if (state.mode() === "running") state.control("paused");
         console.log(
           JSON.stringify({
             status: "paused",
-            outcome: providerFailures >= 2 ? "repeated-provider-errors" : "provider-restriction",
+            outcome: providerFailures >= 2 ? "repeated-provider-errors" : suspension,
           }),
         );
         return { result, blocked: true };

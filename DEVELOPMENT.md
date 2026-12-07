@@ -1809,3 +1809,62 @@ Production Chromium rendered the queue, its idle worker count, and the
 watches, attempt counters, settings, and cooldowns, and verified 120
 prices in the two new pilot runs. All 32 focused tests passed. GitHub
 push was attempted and authentication was unavailable.
+
+### Tokyo pilot navigation and concurrent Chromium setup
+
+Attempt 79 (job 120, OKC–NRT for 12 nights, April 1–May 31, 2027)
+stopped after 3.718 seconds in preflight. The driver had explicitly
+requested `GET https://www.google.com/travel/flights`. It recorded two
+admitted document requests and four policy reads, with zero asset,
+airport, metadata or calendar requests. The stop message was
+“Navigation left the guarded Flights landing workflow.” The attempted
+blocked URL, redirect chain and trigger were absent from the retained
+pilot log and SQLite result. The pilot ran before structured navigation
+diagnostics were deployed. No evidence identifies the blocked target as
+a flight-results page, a challenge, an account or consent page, or a
+robots denial. The old scheduler's `provider-restriction` label was
+assigned from the stop message and cannot establish a provider denial.
+
+| Pilot | Retained diagnostics |
+| --- | --- |
+| Reykjavík, 2 workers | One 61/61 result. The other attempt had the expected code in the focused destination editor, zero recognized visible suggestions and six autocomplete requests. |
+| Oslo, 5 workers | One 61/61 result. Two attempts timed out reopening the initialized calendar after date confirmation. One had the expected code in the focused origin editor and zero recognized suggestions with two autocomplete requests. One reached calendar navigation without an admitted matching calendar request. |
+
+The traces establish where these attempts stopped. They do not record
+airport response content, foreground tab history or a Playwright
+actionability trace, so they cannot establish a selector regression,
+lost focus, exhausted shared autocomplete budget or provider rejection.
+The renderer's focused editor is independent of the foreground tab.
+Review of [Playwright's focus report](https://github.com/microsoft/playwright/issues/41873)
+and [its stalled-CDP-attach report](https://github.com/microsoft/playwright/issues/42882)
+found no matching attach timeout in our traces. The
+[upstream streaming fix](https://github.com/microsoft/playwright/pull/43830)
+is already present in our Chrome 158 build and cannot explain a setup
+failure before a calendar request. A generic click timeout also cannot
+diagnose [the documented transient actionability bug](https://github.com/microsoft/playwright/issues/41562).
+
+The driver now claims the shared browser-control lease before starting
+landing navigation, so another driver cannot focus and hydrate a new
+landing tab during route setup. It still releases the lease during
+collection. At the date handoff it waits for either the route's
+departure control or the priced calendar and accommodates asynchronous
+replacement of the controls. The test exercises both rebuilding the
+departure control and showing the priced picker without another click.
+Calendar request matching, shared budgets, pacing and provider cooldowns
+continue to apply.
+
+The attempt result preserves the first blocked navigation's safe
+classification, phase and event and up to two top-level response status
+records. It records redirect flags without URLs, query values, headers
+or bodies. A disallowed path or parameter is distinguishable from an
+otherwise allowed request exceeding the document budget. The scheduler
+continues suspending on these navigation failures and can identify an
+application navigation guard separately from a provider refusal.
+
+All 35 focused Chrome 158 regressions passed, covering browser handoff,
+two and five local workers, passive collection, scheduler suspension
+and the dashboard. No external airfare requests were made. The running monitor
+was left paused. The previously recommended single retained worker is
+the conservative configuration for a future attended validation.
+Normal unattended operation remains unverified until the Tokyo
+navigation is understood.

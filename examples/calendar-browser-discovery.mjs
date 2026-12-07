@@ -9,7 +9,7 @@ import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
 import { DEFAULT_FLIGHT_COOLDOWN_MS } from "../src/flights/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
 import { getMonitoringLimits, reserveCalendarSend } from "../src/flights/watch/scheduler-control.ts";
-import { configureCalendar, continueCalendar } from "./calendar-browser-controls.mjs";
+import { configureCalendar, continueCalendar, reopenInitializedCalendar } from "./calendar-browser-controls.mjs";
 import { calendarRequestFromForm } from "./passive-calendar.mjs";
 
 const host = "https://www.google.com";
@@ -79,16 +79,19 @@ function visibleButton(page, text) {
     .first();
 }
 
-function landingRequest(url) {
-  return (
-    url.origin === host &&
-    url.pathname === landing &&
-    !url.username &&
-    !url.password &&
-    [...url.searchParams].every(([key, value]) =>
-      key === "hl" ? value === "en" || value === "en-US" : landingRedirectParameters[key] === value,
+export function landingDocumentReason(url, method, documents, retained) {
+  if (retained) return "application-retained-document";
+  if (method !== "GET") return "application-document-method";
+  if (url.origin !== host || url.pathname !== landing) return "application-landing-path";
+  if (
+    url.username ||
+    url.password ||
+    [...url.searchParams].some(([key, value]) =>
+      key === "hl" ? value !== "en" && value !== "en-US" : landingRedirectParameters[key] !== value,
     )
-  );
+  )
+    return "application-landing-parameters";
+  if (documents >= 2) return "application-document-budget";
 }
 
 export function refusedNavigation(url) {
@@ -248,6 +251,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
   let release;
   let handoff;
   let blockedNavigation;
+  let documentResponses = [];
   let active = true;
   const target = process.env.FARE_ATLAS_WORKER_TARGET;
   const workerUrl = process.env.FARE_ATLAS_WORKER_URL;
@@ -362,8 +366,13 @@ async function run(file, watchId, from, through, nights, mode, next) {
       if (handoff) handoff.navigation = documentKind(url);
       const denied = accessReason(url);
       if (!active || denied) {
-        blockedNavigation = { kind: documentKind(url), reason: denied ?? "application-idle-session" };
-        stop = refusedNavigation(url);
+        blockedNavigation ??= {
+          kind: documentKind(url),
+          reason: denied ?? "application-idle-session",
+          phase,
+          event: "same-document",
+        };
+        stop ??= refusedNavigation(url);
       }
     });
     await cdp.send("Page.enable");
@@ -379,6 +388,12 @@ async function run(file, watchId, from, through, nights, mode, next) {
         store.holdProvider(provider, wait);
       }
       const request = response.request();
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame() && documentResponses.length < 2)
+        documentResponses.push({
+          kind: documentKind(URL.parse(response.url())),
+          status,
+          redirected: Boolean(request.redirectedFrom()),
+        });
       if (request.isNavigationRequest() || ["xhr", "fetch"].includes(request.resourceType()))
         report({
           event: "response",
@@ -394,7 +409,13 @@ async function run(file, watchId, from, through, nights, mode, next) {
         const meta = requestSummary(url, event.request.method, event.resourceType);
         const decision = (allowed, reason) => {
           if (!allowed && event.resourceType === "Document" && event.frameId === mainFrame)
-            blockedNavigation = { kind: meta.navigation, reason, redirected: Boolean(event.redirectedRequestId) };
+            blockedNavigation ??= {
+              kind: meta.navigation,
+              reason,
+              phase,
+              event: "document-request",
+              redirected: Boolean(event.redirectedRequestId),
+            };
           report({ event: "request", phase, allowed, reason, ...meta });
         };
         const document = event.resourceType === "Document";
@@ -405,14 +426,14 @@ async function run(file, watchId, from, through, nights, mode, next) {
             ["https://consent.google.com", "https://accounts.google.com"].includes(url?.origin) ||
             (url?.origin === host && url.pathname.startsWith("/sorry/"))
           )
-            stop = refusedNavigation(url);
+            stop ??= refusedNavigation(url);
           decision(false, denied ?? "application-subframe");
           await fail();
           return;
         }
         if (denied || (event.redirectedRequestId && !document)) {
           if (topLevel)
-            stop =
+            stop ??=
               denied === "robots-disallow" || denied === "robots-unavailable"
                 ? `Navigation stopped by ${denied}.`
                 : refusedNavigation(url);
@@ -429,7 +450,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
           return;
         }
         if (!active) {
-          if (topLevel) stop = refusedNavigation(url);
+          if (topLevel) stop ??= refusedNavigation(url);
           decision(false, "application-idle-session");
           await fail();
           return;
@@ -448,14 +469,16 @@ async function run(file, watchId, from, through, nights, mode, next) {
         const metadata = !stop && airportMetadataCodes(url, method, event.request.postData, phase, selected);
         let reason = stop ? "application-stopped" : "application-unclassified-request";
         if (!stop && topLevel) {
-          admit = !retained && method === "GET" && documents < 2 && landingRequest(url);
+          reason = landingDocumentReason(url, method, documents, retained);
+          admit = !reason;
           if (admit) documents++;
           else
             stop =
-              documents >= 2 && landingRequest(url) ? "Landing navigation budget exhausted." : refusedNavigation(url);
+              reason === "application-document-budget"
+                ? "Landing navigation budget exhausted."
+                : refusedNavigation(url);
           if (stop && scheduler)
             scheduler.prepare("UPDATE calendar_scheduler SET mode='paused' WHERE id=1 AND mode='running'").run();
-          reason = documents >= 2 ? "application-document-budget" : "application-landing-path-or-parameters";
         } else if (!stop && google && url.pathname === `${rpc}GetCalendarPicker` && method === "POST") {
           const request = calendarRequestFromForm(event.request.postData, "USD");
           if (request?.mode === "fixed-duration")
@@ -528,10 +551,14 @@ async function run(file, watchId, from, through, nights, mode, next) {
         decision(admit, admit ? undefined : reason);
         await (admit ? cdp.send("Fetch.continueRequest", { requestId }) : fail());
       })().catch(() => {
-        stop = "Request guard failed.";
+        stop ??= "Request guard failed.";
       });
     });
     await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+    phase = "claim browser controls";
+    await claimUi();
+    check();
+    phase = "landing navigation";
     await page.goto(host + landing, { waitUntil: "domcontentloaded", timeout: 10_000 });
     check();
     if (await page.evaluate(() => !!navigator.serviceWorker?.controller))
@@ -581,22 +608,9 @@ async function run(file, watchId, from, through, nights, mode, next) {
           await page.waitForURL((url) => documentKind(url) === "route-state-landing", { timeout: 4500 });
           check();
           phase = "open initialized calendar";
-          const priced = page
-            .getByText(/^\d+ (?:day|night) trips?$/)
-            .filter({ visible: true })
-            .first();
-          if (!(await priced.isVisible()) && !sent) await departureInput.click({ timeout: 6000 });
-          await page
-            .getByText(/^\d+ (?:day|night) trips?$/)
-            .filter({ visible: true })
-            .first()
-            .waitFor({ timeout: 5500 })
-            .catch((error) => {
-              if (!sent) throw error;
-            });
+          await reopenInitializedCalendar(page, departureInput, check, () => sent > 0);
         },
       );
-    await claimUi();
     await waitForLanding();
     const initialCommit = lastLandingCommit;
     try {
@@ -637,6 +651,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
         phase,
         handoff,
         blockedNavigation,
+        documentResponses,
         status: done() ? "complete" : "pending",
         outcome: stop ?? jobState()?.outcome,
       };
@@ -652,6 +667,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
       job = undefined;
       phase = "retained preflight";
       blockedNavigation = undefined;
+      documentResponses = [];
       if (scheduler) attemptId = Number(work.attemptId);
       check();
       if (await visibleChallenge(page)) {
@@ -768,6 +784,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
       phase,
       handoff,
       blockedNavigation,
+      documentResponses,
       status: "stopped",
       outcome: stop ?? String(error.message).split("\n")[0],
     };

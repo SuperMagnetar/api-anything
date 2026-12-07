@@ -3,12 +3,28 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { routeKey } from "../examples/calendar-scheduler.mjs";
+import { calendarSuspension, routeKey } from "../examples/calendar-scheduler.mjs";
 import { provider, SchedulerState, windows } from "../examples/calendar-scheduler-state.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
 import { reserveCalendarSend, schedulerStatus } from "../src/flights/watch/scheduler-control.ts";
 import { runAuthorizedVerification } from "../src/flights/watch/verify.ts";
+
+test("scheduler suspends on application navigation blocks and gives provider errors precedence", () => {
+  const rejected = {
+    outcome: "Navigation left the guarded Flights landing workflow.",
+    blockedNavigation: { reason: "application-landing-parameters" },
+  };
+  assert.equal(calendarSuspension(rejected), "browser-navigation-guard");
+  assert.equal(
+    calendarSuspension({ ...rejected, outcome: "Navigation stopped by robots-disallow." }),
+    "provider-restriction",
+  );
+  assert.equal(calendarSuspension({ ...rejected, outcome: "Stopped on HTTP 403." }), "provider-restriction");
+  assert.equal(calendarSuspension({ ...rejected, collection: [{ outcome: "rate-limited" }] }), "rate-limited");
+  assert.equal(calendarSuspension({ ...rejected, collection: [{ reason: "access-required" }] }), "access-required");
+  assert.equal(calendarSuspension({ outcome: "Airport suggestions unavailable." }), undefined);
+});
 
 function setup(t, overrides = {}) {
   const directory = mkdtempSync(join(tmpdir(), "calendar-scheduler-test-"));

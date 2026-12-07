@@ -110,6 +110,24 @@ async function party(page, check) {
 
 const durationLabel = (page) => page.getByText(/^\d+ (?:day|night) trips?$/, { exact: true }).filter({ visible: true });
 
+export async function reopenInitializedCalendar(page, departureInput, check, ready) {
+  const priced = durationLabel(page).first();
+  if (ready() || (await priced.isVisible())) return;
+  try {
+    await priced.or(departureInput).first().waitFor({ timeout: 6000 });
+    check();
+    if (!ready() && !(await priced.isVisible())) await departureInput.click({ timeout: 6000 });
+  } catch (error) {
+    check();
+    if (!ready() && !(await priced.isVisible())) throw error;
+  }
+  if (!ready())
+    await priced.waitFor({ timeout: 5500 }).catch((error) => {
+      check();
+      if (!ready()) throw error;
+    });
+}
+
 async function setDuration(page, nights, check) {
   const label = durationLabel(page);
   for (let i = 0; i < 15; i++) {
