@@ -7,22 +7,8 @@ import { Permits } from "../src/jobs.ts";
 import { BrowserHost, BrowserRun, routeKey } from "./calendar-scheduler-browser.mjs";
 import { provider, SchedulerState, supported, windows } from "./calendar-scheduler-state.mjs";
 
+export { calendarSuspension } from "./calendar-scheduler-recovery.mjs";
 export { routeKey };
-
-const stopProvider =
-  /cooldown|rate limit|challenge|consent|sign.in|robots|access|disallow|navigation left|navigation budget|guard failed|service worker|HTTP (?:401|403|429|451|503)/i;
-
-export function calendarSuspension(result) {
-  if (result.collection?.some((row) => row.outcome === "rate-limited")) return "rate-limited";
-  if (result.collection?.some((row) => row.reason === "access-required")) return "access-required";
-  if (!stopProvider.test(result.outcome ?? "")) return;
-  if (
-    /^application-/.test(result.blockedNavigation?.reason ?? "") &&
-    /navigation left|navigation budget/i.test(result.outcome)
-  )
-    return "browser-navigation-guard";
-  return "provider-restriction";
-}
 
 async function main(file, command, args) {
   if (!file || !["status", "start", "serve", "once", "pause", "stop"].includes(command))
@@ -100,13 +86,14 @@ async function main(file, command, args) {
             workerActive: !probe,
             providerCooldownUntilMs: timing.cooldownUntilMs ?? null,
             nextExecutionMs:
-              status.mode === "running" && !probe && next
+              status.mode === "running" && next
                 ? Math.max(
                     next.next,
                     state.nextAt(),
                     state.budgetUntil(now, limits.dailyAttempts),
                     state.lastAttemptEnd() + limits.minimumGapMs,
                     timing.cooldownUntilMs ?? 0,
+                    status.stateChange?.reason === "rpc-13-cooldown" ? (status.stateChange.retryAtMs ?? 0) : 0,
                     (timing.lastCheckedAtMs ?? 0) + next.watch.minIntervalMs,
                   )
                 : null,
@@ -151,9 +138,8 @@ async function main(file, command, args) {
           JSON.stringify({ event: "destination-sweep-finished", watchId: work.watch.id, cycle: work.cycle, dueAtMs }),
         );
     };
-    let lastReportedMode;
+    let lastReportedState;
     let attempted = 0;
-    let providerFailures = 0;
     const execute = async (work, id, now, interval, browser, slot, limits) => {
       let result;
       try {
@@ -178,46 +164,35 @@ async function main(file, command, args) {
         result = { ...result, status: "failed", outcome: String(error.message).split("\n")[0] };
         await browser.endRoute();
       }
-      const suspension = calendarSuspension(result);
       const classification = result.collection?.findLast((row) => row.reason)?.reason;
-      if (suspension)
-        result.failure = suspension === "provider-restriction" ? (classification ?? suspension) : suspension;
       if (classification || !["cached", "complete"].includes(result.status)) {
         result.failure ??= classification ?? (result.sent ? "incomplete-calendar" : "browser-did-not-collect");
-        if (result.jobId) store.watches.notePassiveFailure(result.jobId, result.failure);
       }
       if (result.sent === 0 && result.status === "stopped") await browser.endRoute();
-      if (result.failure === "provider-error") providerFailures++;
-      else if (result.sent) providerFailures = 0;
       result.elapsedMs = Date.now() - now;
       result.metered = result.status !== "failed";
       state.pace(Date.now() + interval);
-      state.finish(id, result, values.window ? undefined : work);
+      state.finish(id, result, values.window ? undefined : work, {
+        now: Date.now(),
+        cooldownUntilMs: store.providerTiming(provider).cooldownUntilMs,
+        service,
+      });
+      if (result.failure && result.jobId) store.watches.notePassiveFailure(result.jobId, result.failure);
       console.log(JSON.stringify({ watchId: work.watch.id, request: work.request, ...result }));
-      if (providerFailures >= 2 || suspension) {
-        if (state.mode() === "running") state.control("paused");
-        console.log(
-          JSON.stringify({
-            status: "paused",
-            outcome: providerFailures >= 2 ? "repeated-provider-errors" : suspension,
-          }),
-        );
-        return { result, blocked: true };
-      }
-
-      return { result, blocked: false };
+      return { result, blocked: state.mode() !== "running" };
     };
 
     while (!interrupted && (service || (state.mode() === "running" && (command === "start" || attempted < max)))) {
       const mode = state.mode();
-      if (service && mode !== lastReportedMode) {
-        console.log(JSON.stringify({ event: "scheduler-mode", mode, limits: state.limits() }));
-        lastReportedMode = mode;
+      const change = state.stateChange();
+      const signature = JSON.stringify([mode, change]);
+      if (service && signature !== lastReportedState) {
+        console.log(JSON.stringify({ event: "scheduler-mode", mode, change, limits: state.limits() }));
+        lastReportedState = signature;
       }
       if (mode !== "running") {
         await closeRoutes();
         await host.close();
-        providerFailures = 0;
         await sleep(2000);
         continue;
       }
@@ -234,13 +209,23 @@ async function main(file, command, args) {
         continue;
       }
       const timing = store.providerTiming(provider);
-      if ((timing.cooldownUntilMs ?? 0) > now) {
-        state.control("paused");
-        console.log(
-          JSON.stringify({ status: "paused", outcome: "provider-cooldown", untilMs: timing.cooldownUntilMs }),
-        );
-        if (service) continue;
-        break;
+      const retryAt = Math.max(
+        timing.cooldownUntilMs ?? 0,
+        change?.reason === "rpc-13-cooldown" ? (change.retryAtMs ?? 0) : 0,
+      );
+      if (retryAt > now) {
+        if (change?.reason !== "rpc-13-cooldown" || !service) {
+          state.control("paused", "unclassified-cooldown", {
+            detail: "Provider hold without a confirmed transient cause",
+            retryAtMs: timing.cooldownUntilMs,
+          });
+          if (service) continue;
+          break;
+        }
+        await closeRoutes();
+        await host.close();
+        await sleep(Math.min(retryAt - now, 2000));
+        continue;
       }
       const budgetUntil = state.budgetUntil(now, limits.dailyAttempts);
       if (command === "once" && budgetUntil) {
@@ -266,7 +251,8 @@ async function main(file, command, args) {
       const key = routeKey(work.request);
       if (currentRoute !== key) await closeRoutes();
       currentRoute = key;
-      const width = command === "once" ? (pilotWidth ?? 1) : limits.workerCount;
+      const width =
+        change?.reason === "rpc-13-cooldown" ? 1 : command === "once" ? (pilotWidth ?? 1) : limits.workerCount;
       while (browsers.size > width) {
         const [slot, idle] = browsers.entries().next().value;
         await idle.endRoute();
@@ -357,6 +343,7 @@ async function main(file, command, args) {
           }
           if (!values.window) {
             const repeat =
+              !result.deferred &&
               !["cached", "complete"].includes(result.status) &&
               task.picked.tried < 2 &&
               !result.collection?.some((row) => ["provider-error", "unsupported-request"].includes(row.reason));
@@ -374,7 +361,7 @@ async function main(file, command, args) {
     if (release) {
       clearInterval(heartbeat);
       if (service) state.heartbeat(0);
-      else if (state.mode() === "running") state.control("stopped");
+      else if (state.mode() === "running") state.control("stopped", "cli-run-ended");
       await closeRoutes();
       await host.close();
       release();

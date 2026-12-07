@@ -400,8 +400,15 @@ test("monitoring controls require an online service, honor same-origin checks an
   db.prepare("UPDATE calendar_scheduler_service SET heartbeat_ms=? WHERE id=1").run(state.clock());
   assert.equal((await post("/api/scheduler", { mode: "running" }, { origin: "https://other.test" })).status, 403);
   assert.equal((await post("/api/scheduler", { mode: "running" })).status, 200);
-  assert.equal((await (await get()).json()).scheduler.mode, "running");
+  const running = (await (await get()).json()).scheduler;
+  assert.equal(running.mode, "running");
+  const startedAgain = await (await post("/api/scheduler", { mode: "running" })).json();
+  assert.deepEqual(startedAgain.stateHistory, running.stateHistory);
   assert.equal((await post("/api/scheduler", { mode: "paused" })).status, 200);
+  const paused = (await (await get()).json()).scheduler;
+  assert.equal(paused.stateChange.reason, "manual-pause");
+  assert.equal(paused.stateChange.origin, "dashboard");
+  assert.equal(paused.nextExecutionMs, null);
   const reopened = new DashboardState(file, false, state.clock);
   try {
     assert.equal(reopened.scheduler().mode, "paused");
@@ -414,6 +421,9 @@ test("monitoring controls require an online service, honor same-origin checks an
     reopened.close();
   }
   assert.equal((await post("/api/scheduler", { mode: "stopped" })).status, 200);
+  const stopped = (await (await get()).json()).scheduler;
+  assert.equal(stopped.stateChange.reason, "manual-stop");
+  assert.ok(stopped.stateHistory.some((row: { reason: string }) => row.reason === "manual-pause"));
 });
 
 test("Chromium operates all three monitoring controls on a local dashboard without a worker", async (t) => {

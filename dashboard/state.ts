@@ -169,6 +169,7 @@ export class DashboardState {
               snapshot.pacedUntilMs,
               snapshot.budgetUntilMs,
               timing.cooldownUntilMs ?? 0,
+              snapshot.stateChange?.reason === "rpc-13-cooldown" ? (snapshot.stateChange.retryAtMs ?? 0) : 0,
             )
           : null,
     };
@@ -179,7 +180,13 @@ export class DashboardState {
   }
 
   setSchedulerMode(mode: SchedulerMode) {
-    schedulerControl(this.#db, mode);
+    schedulerControl(
+      this.#db,
+      mode,
+      "dashboard",
+      mode === "running" ? "manual-start" : mode === "paused" ? "manual-pause" : "manual-stop",
+      { atMs: this.clock() },
+    );
     return this.scheduler();
   }
 

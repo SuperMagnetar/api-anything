@@ -1911,3 +1911,32 @@ diagnostics and genuine coverage before moving to a two-worker pilot.
 Both pilots must use the same rolling budget and 180-second gap. Keep
 the monitor paused on another unexpected navigation, access denial,
 challenge or rate limit.
+
+### Scheduler recovery and state history
+
+Attempt 83 demonstrated an HTTP 200 calendar response with in-band RPC
+13, a ten-minute hold, and an automatic pause that the old service
+labeled as a restriction. A later, separate Stop had no audit entry.
+The scheduler now records timestamped state changes in SQLite with
+their origin, reason, relevant attempt and recovery time.
+
+Only a typed HTTP 200 RPC 13 provider error qualifies for automatic
+recovery. The scheduler retains the existing minimum ten-minute
+provider hold and any longer Retry-After. It defers the affected window
+for the current sweep, keeps its queued job and partial coverage, and
+allows one metered, single-worker trial on the next eligible window
+after the hold and normal pacing and budget gates. Fresh calendar
+coverage closes the breaker. A second consecutive failure suspends
+monitoring. An unexplained failure defers that window and two
+consecutive unexplained failures require operator review. An
+interrupted in-flight attempt found on restart also requires review.
+These controls follow the limited half-open trial in the
+[Circuit Breaker pattern](https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker).
+
+Access restrictions, robots rules, rate limits, unexpected navigations
+and unclassified provider holds still suspend monitoring. Manual Pause
+and Stop persist and require a new Start. Automatic state updates
+cannot override a manual stop or pause. The dashboard displays the
+reason and origin, the current cooldown and next eligible time, and
+recent state changes and RPC codes. Legacy transitions remain
+unattributed.

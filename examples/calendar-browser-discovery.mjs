@@ -8,8 +8,9 @@ import { calendarRequestSchema, epochDay } from "../src/flights/calendar/model.t
 import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
 import { DEFAULT_FLIGHT_COOLDOWN_MS } from "../src/flights/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
-import { getMonitoringLimits, reserveCalendarSend } from "../src/flights/watch/scheduler-control.ts";
+import { getMonitoringLimits, reserveCalendarSend, schedulerControl } from "../src/flights/watch/scheduler-control.ts";
 import { configureCalendar, continueCalendar, reopenInitializedCalendar } from "./calendar-browser-controls.mjs";
+import { calendarFailure } from "./calendar-scheduler-recovery.mjs";
 import { calendarRequestFromForm } from "./passive-calendar.mjs";
 
 const host = "https://www.google.com";
@@ -316,8 +317,19 @@ async function run(file, watchId, from, through, nights, mode, next) {
       if (!rules) return "robots-unavailable";
       return rules(url) ? null : "robots-disallow";
     };
-    if (accessReason(new URL(host + landing)) || accessReason(new URL(`${host + rpc}GetCalendarPicker`)))
-      throw new Error("Landing or calendar request did not pass the access instructions.");
+    const checkAccess = () => {
+      const reason = accessReason(new URL(host + landing)) || accessReason(new URL(`${host + rpc}GetCalendarPicker`));
+      if (reason) throw new Error(`Landing or calendar did not pass the access instructions (${reason}).`);
+    };
+    const suspendGuard = (reason) => {
+      if (!scheduler || !stop) return;
+      const failure = calendarFailure({ outcome: stop, blockedNavigation: { reason } });
+      schedulerControl(scheduler, "paused", "browser-guard", failure?.kind ?? "browser-navigation-guard", {
+        detail: failure?.detail ?? reason,
+        attemptId,
+      });
+    };
+    checkAccess();
     browser = await chromium.connectOverCDP(await attachEndpoint(), { noDefaults: true, timeout: 5000 });
     const pages = browser.contexts().flatMap((entry) => entry.pages());
     page = target ? pages.find((item) => item.url() === workerUrl) : pages.length === 1 ? pages[0] : undefined;
@@ -437,8 +449,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
               denied === "robots-disallow" || denied === "robots-unavailable"
                 ? `Navigation stopped by ${denied}.`
                 : refusedNavigation(url);
-          if (topLevel && stop && scheduler)
-            scheduler.prepare("UPDATE calendar_scheduler SET mode='paused' WHERE id=1 AND mode='running'").run();
+          if (topLevel) suspendGuard(denied);
           if (topLevel && handoff) handoff.navigation = documentKind(url);
           decision(false, denied ?? "application-resource-redirect");
           await fail();
@@ -477,8 +488,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
               reason === "application-document-budget"
                 ? "Landing navigation budget exhausted."
                 : refusedNavigation(url);
-          if (stop && scheduler)
-            scheduler.prepare("UPDATE calendar_scheduler SET mode='paused' WHERE id=1 AND mode='running'").run();
+          suspendGuard(reason);
         } else if (!stop && google && url.pathname === `${rpc}GetCalendarPicker` && method === "POST") {
           const request = calendarRequestFromForm(event.request.postData, "USD");
           if (request?.mode === "fixed-duration")
@@ -700,8 +710,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
       if (now - policyCheckedAt >= 15 * 60_000) {
         permitted = await policies(() => policyRequests++);
         policyCheckedAt = Date.now();
-        if (accessReason(new URL(host + landing)) || accessReason(new URL(`${host + rpc}GetCalendarPicker`)))
-          throw new Error("Landing or calendar request did not pass the access instructions.");
+        checkAccess();
       }
       job = store.watches.queuePassiveWindow(watch.id, selected, provider, now);
       retained = true;

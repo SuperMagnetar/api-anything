@@ -7,7 +7,7 @@ import { calendarSuspension, routeKey } from "../examples/calendar-scheduler.mjs
 import { provider, SchedulerState, windows } from "../examples/calendar-scheduler-state.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
-import { reserveCalendarSend, schedulerStatus } from "../src/flights/watch/scheduler-control.ts";
+import { reserveCalendarSend, schedulerControl, schedulerStatus } from "../src/flights/watch/scheduler-control.ts";
 import { runAuthorizedVerification } from "../src/flights/watch/verify.ts";
 
 test("scheduler suspends on application navigation blocks and gives provider errors precedence", () => {
@@ -16,14 +16,12 @@ test("scheduler suspends on application navigation blocks and gives provider err
     blockedNavigation: { reason: "application-landing-parameters" },
   };
   assert.equal(calendarSuspension(rejected), "browser-navigation-guard");
-  assert.equal(
-    calendarSuspension({ ...rejected, outcome: "Navigation stopped by robots-disallow." }),
-    "provider-restriction",
-  );
-  assert.equal(calendarSuspension({ ...rejected, outcome: "Stopped on HTTP 403." }), "provider-restriction");
+  assert.equal(calendarSuspension({ ...rejected, outcome: "Navigation stopped by robots-disallow." }), "access-policy");
+  assert.equal(calendarSuspension({ ...rejected, outcome: "Stopped on HTTP 403." }), "access-required");
   assert.equal(calendarSuspension({ ...rejected, collection: [{ outcome: "rate-limited" }] }), "rate-limited");
   assert.equal(calendarSuspension({ ...rejected, collection: [{ reason: "access-required" }] }), "access-required");
   assert.equal(calendarSuspension({ outcome: "Airport suggestions unavailable." }), undefined);
+  assert.equal(calendarSuspension({ outcome: "Stopped on HTTP 503." }), "unclassified-provider-response");
 });
 
 function setup(t, overrides = {}) {
@@ -43,6 +41,84 @@ function setup(t, overrides = {}) {
   });
   return { file, store, watch };
 }
+
+test("RPC 13 defers a partial job and permits only one metered trial after the persistent cooldown", (t) => {
+  const { file, watch, store } = setup(t);
+  const now = Date.parse("2027-02-01T12:00:00Z");
+  const cooldownUntilMs = now + 600_000;
+  const rpc13 = () => ({
+    status: "pending",
+    sent: 1,
+    coveredDates: 30,
+    outcome: "Provider entered cooldown.",
+    collection: [{ status: 200, outcome: "transient-failure", reason: "provider-error", rpcCode: 13 }],
+  });
+  let state = new SchedulerState(file);
+  t.after(() => state.close());
+  state.control("running");
+  const first = state.work([watch], now)[0];
+  const firstId = state.begin(first, now, 0, first.request.nights, state.limits());
+  store.holdProvider(provider, 600_000, now);
+  state.finish(firstId, rpc13(), first, { now, cooldownUntilMs, service: true });
+  assert.equal(state.mode(), "running");
+  assert.equal(state.stateChange().reason, "rpc-13-cooldown");
+  state.close();
+  state = new SchedulerState(file);
+  state.recover();
+  const trial = state.work([watch], cooldownUntilMs)[0];
+  assert.notEqual(trial.index, first.index);
+  assert.equal(state.status().recent[0].result.coveredDates, 30);
+  assert.equal(state.begin(trial, cooldownUntilMs - 1, 0, trial.request.nights, state.limits()), undefined);
+  const trialId = state.begin(trial, cooldownUntilMs, 0, trial.request.nights, state.limits());
+  assert.equal(reserveCalendarSend(state.db, cooldownUntilMs, 0, provider, trialId), true);
+  assert.equal(state.begin(first, cooldownUntilMs, 0, first.request.nights, state.limits()), undefined);
+  state.finish(trialId, rpc13(), trial, {
+    now: cooldownUntilMs,
+    cooldownUntilMs: cooldownUntilMs + 600_000,
+    service: true,
+  });
+  assert.equal(state.mode(), "paused");
+  assert.equal(state.stateChange().reason, "repeated-failures");
+  assert.equal(state.stateChange().attemptId, trialId);
+});
+
+test("manual pause and stop win over in-flight outcomes, and fresh calendar data closes the breaker", (t) => {
+  const { file, watch } = setup(t);
+  const state = new SchedulerState(file);
+  t.after(() => state.close());
+  const now = Date.parse("2027-02-01T12:00:00Z");
+  const first = state.work([watch], now)[0];
+  const fail = (id, when) => state.finish(id, { status: "pending", sent: 0 }, first, { now: when, service: true });
+  state.control("running");
+  const firstId = state.begin(first, now);
+  fail(firstId, now);
+  assert.equal(state.stateChange().reason, "ambiguous-failure");
+  const next = state.work([watch], now + 1)[0];
+  const success = state.begin(next, now + 1);
+  state.finish(
+    success,
+    {
+      status: "complete",
+      sent: 1,
+      collection: [{ outcome: "complete", runId: 99, covered: 2 }],
+    },
+    next,
+    { now: now + 2, service: true },
+  );
+  assert.equal(state.stateChange().reason, "provider-recovered");
+  for (const offset of [3, 4]) fail(state.begin(first, now + offset), now + offset);
+  assert.equal(state.mode(), "paused");
+  assert.equal(state.stateChange().reason, "repeated-failures");
+  for (const mode of ["paused", "stopped"]) {
+    state.control("running");
+    const id = state.begin(first, now + 5);
+    schedulerControl(state.db, mode, "dashboard", mode === "paused" ? "manual-pause" : "manual-stop");
+    fail(id, now + 6);
+    state.recover();
+    assert.equal(state.mode(), mode);
+    assert.equal(state.stateChange().origin, "dashboard");
+  }
+});
 
 test("scheduler uses adjacent calendar months and covers the full default horizon by duration", (t) => {
   const { watch } = setup(t);

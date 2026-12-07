@@ -24,6 +24,14 @@ export function initScheduler(db: DatabaseSync) {
       id INTEGER PRIMARY KEY CHECK (id = 1), mode TEXT NOT NULL, next_ms INTEGER NOT NULL
     );
     INSERT OR IGNORE INTO calendar_scheduler VALUES (1, 'stopped', 0);
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_events (
+      id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, mode TEXT NOT NULL, origin TEXT NOT NULL,
+      reason TEXT NOT NULL, detail TEXT, attempt_id INTEGER, retry_ms INTEGER
+    );
+    CREATE TRIGGER IF NOT EXISTS calendar_scheduler_apply_event
+    AFTER INSERT ON calendar_scheduler_events BEGIN
+      UPDATE calendar_scheduler SET mode=NEW.mode WHERE id=1;
+    END;
     CREATE TABLE IF NOT EXISTS calendar_scheduler_watches (
       watch_id TEXT PRIMARY KEY, cycle TEXT NOT NULL, cursor INTEGER NOT NULL, tried INTEGER NOT NULL,
       due_ms INTEGER NOT NULL, last_ms INTEGER NOT NULL
@@ -67,8 +75,45 @@ export function initScheduler(db: DatabaseSync) {
   `);
 }
 
-export function schedulerControl(db: DatabaseSync, mode: SchedulerMode) {
-  db.prepare("UPDATE calendar_scheduler SET mode = ? WHERE id = 1").run(mode);
+export function schedulerControl(
+  db: DatabaseSync,
+  mode: SchedulerMode,
+  origin: "dashboard" | "cli" | "scheduler" | "browser-guard",
+  reason: string,
+  options: { atMs?: number; detail?: string; attemptId?: number; retryAtMs?: number } = {},
+) {
+  db.prepare(`
+    INSERT INTO calendar_scheduler_events (at_ms, mode, origin, reason, detail, attempt_id, retry_ms)
+    SELECT ?, ?, ?, ?, ?, ?, ? FROM calendar_scheduler
+    WHERE id=1 AND (mode='running' OR (? IN ('dashboard', 'cli') AND ? <> 'cli-run-ended'))
+  `).run(
+    options.atMs ?? Date.now(),
+    mode,
+    origin,
+    reason,
+    options.detail ?? null,
+    options.attemptId ?? null,
+    options.retryAtMs ?? null,
+    origin,
+    reason,
+  );
+}
+
+const eventColumns = "at_ms AS atMs, mode, origin, reason, detail, attempt_id AS attemptId, retry_ms AS retryAtMs";
+type SchedulerEvent = {
+  atMs: number;
+  mode: SchedulerMode;
+  origin: string;
+  reason: string;
+  detail: string | null;
+  attemptId: number | null;
+  retryAtMs: number | null;
+};
+
+export function schedulerStateChange(db: DatabaseSync) {
+  return db.prepare(`SELECT ${eventColumns} FROM calendar_scheduler_events ORDER BY id DESC LIMIT 1`).get() as
+    | SchedulerEvent
+    | undefined;
 }
 
 export function getMonitoringLimits(db: DatabaseSync) {
@@ -178,6 +223,8 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
       json_extract(request,'$.departure.through') AS departureThrough,
       COALESCE(json_extract(result,'$.status'),'running') AS status,
       json_extract(result,'$.failure') AS failure,
+      (SELECT json_extract(value,'$.rpcCode') FROM json_each(result,'$.collection')
+        WHERE json_extract(value,'$.rpcCode') IS NOT NULL ORDER BY key DESC LIMIT 1) AS rpcCode,
       json_extract(result,'$.blockedNavigation.reason') AS navigationReason,
       json_extract(result,'$.coveredDates') AS coveredDates,
       json_array_length(result,'$.missingDates') AS missingDates,
@@ -194,6 +241,8 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
   const limits = getMonitoringLimits(db);
   return {
     ...control,
+    stateChange: schedulerStateChange(db) ?? null,
+    stateHistory: db.prepare(`SELECT ${eventColumns} FROM calendar_scheduler_events ORDER BY id DESC LIMIT 12`).all(),
     pacedUntilMs: Math.max(monitoringPacedUntil(db), monitoringLastAttemptEnd(db) + limits.minimumGapMs),
     budgetUntilMs: monitoringBudgetUntil(db, now, limits.dailyAttempts),
     serviceOnline: control.heartbeatMs > now - schedulerLimits.heartbeatMaxAgeMs,

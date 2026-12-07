@@ -10,9 +10,10 @@ import {
   monitoringLastAttemptEnd,
   monitoringPacedUntil,
   schedulerControl,
+  schedulerStateChange,
 } from "../src/flights/watch/scheduler-control.ts";
-
 import { destinationSchedule, supported, watchRefreshDays, windows } from "../src/flights/watch/scheduler-plan.ts";
+import { calendarFailure, confirmedCalendar } from "./calendar-scheduler-recovery.mjs";
 
 const dayMs = 86_400_000;
 export const provider = "google-flights-passive";
@@ -28,8 +29,17 @@ export class SchedulerState {
     this.db.close();
   }
 
-  control(mode) {
-    schedulerControl(this.db, mode);
+  control(mode, reason, options) {
+    schedulerControl(
+      this.db,
+      mode,
+      reason && reason !== "cli-run-ended" ? "scheduler" : "cli",
+      reason ?? (mode === "running" ? "manual-start" : mode === "paused" ? "manual-pause" : "manual-stop"),
+      options,
+    );
+  }
+  stateChange() {
+    return schedulerStateChange(this.db);
   }
   limits() {
     return getMonitoringLimits(this.db);
@@ -56,6 +66,7 @@ export class SchedulerState {
     const state = this.db.prepare("SELECT mode FROM calendar_scheduler").get();
     return {
       ...state,
+      stateChange: this.stateChange(),
       nextAtMs: this.nextAt(),
       watches: this.db.prepare("SELECT * FROM calendar_scheduler_watches ORDER BY watch_id").all(),
       recent: this.db
@@ -80,7 +91,9 @@ export class SchedulerState {
     const refused = this.db
       .prepare(`
       SELECT request FROM calendar_scheduler_attempts
-      WHERE watch_id=? AND started_ms>=? AND json_extract(result,'$.failure')='provider-error'
+      WHERE watch_id=? AND started_ms>=? AND
+        (json_extract(result,'$.deferred')=1 OR
+         (json_extract(result,'$.failure')='provider-error' AND json_extract(result,'$.recovery') IS NULL))
     `)
       .all(watchId, Date.parse(cycle))
       .map((row) => JSON.parse(row.request));
@@ -178,10 +191,16 @@ export class SchedulerState {
   begin(work, now, gap = 0, slot, limits) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      const change = this.stateChange();
       if (
         limits &&
         (this.mode() !== "running" ||
           this.nextAt() > now ||
+          this.db
+            .prepare("SELECT 1 FROM flight_provider_cooldowns WHERE provider=? AND until_ms>?")
+            .get(provider, now) ||
+          (change?.reason === "rpc-13-cooldown" &&
+            (change.retryAtMs > now || this.db.prepare("SELECT 1 FROM calendar_scheduler_claims LIMIT 1").get())) ||
           this.budgetUntil(now, limits.dailyAttempts) ||
           this.budgetUntil(now, work.watch.maxCalendarSearches, work.watch.id))
       ) {
@@ -213,9 +232,10 @@ export class SchedulerState {
       throw error;
     }
   }
-  finish(id, result, work) {
+  finish(id, result, work, policy) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (policy) this.settle(id, result, policy);
       this.db.prepare("UPDATE calendar_scheduler_attempts SET result=? WHERE id=?").run(JSON.stringify(result), id);
       if (work && (result.status === "complete" || result.status === "cached")) {
         this.db
@@ -232,13 +252,46 @@ export class SchedulerState {
       throw error;
     }
   }
+  settle(id, result, { now, cooldownUntilMs, service }) {
+    const failure = calendarFailure(result);
+    const prior = this.stateChange();
+    const recovery = prior?.reason === "rpc-13-cooldown";
+    const previousFailure = recovery || prior?.reason === "ambiguous-failure";
+    const started = this.db.prepare("SELECT started_ms FROM calendar_scheduler_attempts WHERE id=?").get(id).started_ms;
+    const record = (mode, reason, detail, retryAtMs) =>
+      this.control(mode, reason, { atMs: now, detail, attemptId: id, retryAtMs });
+    if (failure) {
+      result.recovery = failure.kind;
+      result.deferred = Boolean(failure.defer || failure.kind === "rpc-13");
+      result.failure = failure.kind === "provider-hold" ? "provider-cooldown" : failure.kind;
+      if (failure.suspend) {
+        record("paused", failure.kind, failure.detail);
+      } else if (failure.kind === "rpc-13") {
+        if (!service || previousFailure || !cooldownUntilMs)
+          record("paused", previousFailure ? "repeated-failures" : "rpc-13-suspended", failure.detail, cooldownUntilMs);
+        else record("running", "rpc-13-cooldown", failure.detail, cooldownUntilMs);
+      } else if (failure.kind === "ambiguous-failure" || !(cooldownUntilMs > now)) {
+        if (previousFailure) record("paused", "repeated-failures", failure.detail);
+        else record("running", failure.kind, failure.detail);
+      }
+    } else if (
+      result.sent &&
+      confirmedCalendar(result) &&
+      previousFailure &&
+      started >= (prior.retryAtMs ?? prior.atMs)
+    ) {
+      record("running", "provider-recovered", "Calendar coverage collected");
+    }
+  }
   recover() {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db.exec("DELETE FROM calendar_scheduler_workers; DELETE FROM calendar_scheduler_claims;");
-      this.db
+      const interrupted = this.db
         .prepare("UPDATE calendar_scheduler_attempts SET result=? WHERE result IS NULL")
         .run(JSON.stringify({ status: "interrupted" }));
+      if (interrupted.changes)
+        this.control("paused", "interrupted-attempt", { detail: "Worker exited with unfinished calendar attempts" });
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");

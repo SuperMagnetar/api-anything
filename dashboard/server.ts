@@ -135,13 +135,17 @@ export function dashboardServer(state: DashboardState, calendarProvider?: Calend
             json(response, state.setMonitoringLimits(await body(request)));
             return;
           case "/api/scheduler": {
-            const scheduler = state.scheduler();
-            if (!scheduler.controls) throw new RequestError(403, "Scheduler controls are disabled.");
+            if (!state.scheduler().controls) throw new RequestError(403, "Scheduler controls are disabled.");
             const { mode } = z.object({ mode: z.enum(["running", "paused", "stopped"]) }).parse(await body(request));
+            const scheduler = state.scheduler();
             if (mode === "running" && !scheduler.serviceOnline)
               throw new RequestError(409, "The scheduler service is offline.");
             if (mode === "running" && (scheduler.cooldownUntilMs ?? 0) > state.clock())
               throw new RequestError(409, "The provider cooldown is active.");
+            if (mode === "running" && scheduler.mode === "running") {
+              json(response, scheduler);
+              return;
+            }
             json(response, state.setSchedulerMode(mode));
             return;
           }

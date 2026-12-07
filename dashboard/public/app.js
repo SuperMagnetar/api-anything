@@ -207,13 +207,47 @@ function comparisons() {
   );
 }
 
+function schedulerReason(reason) {
+  return (
+    {
+      "manual-start": "Start requested",
+      "manual-stop": "Stop requested",
+      "manual-pause": "Pause requested",
+      "cli-run-ended": "CLI run finished",
+      "rpc-13-cooldown": "Transient provider error. One recovery attempt is allowed after the cooldown",
+      "rpc-13-suspended": "Transient provider error. The bounded run requires a new Start",
+      "provider-recovered": "Provider recovery confirmed",
+      "repeated-failures": "Suspended after consecutive failures",
+      "interrupted-attempt": "Suspended after an interrupted attempt",
+      "rate-limited": "Suspended for provider rate limiting",
+      "access-required": "Suspended for provider access requirements",
+      "access-policy": "Suspended by provider access instructions",
+      "browser-navigation-guard": "Suspended by the browser guard",
+      "unclassified-provider-response": "Suspended after an unexplained provider response",
+      "unclassified-cooldown": "Suspended after an unexplained provider cooldown",
+      "ambiguous-failure": "Unexplained search failure. The affected window was deferred",
+    }[reason] ?? reason
+  );
+}
+
 function schedulerPanel() {
   const scheduler = state.scheduler;
   const totals = scheduler.totals;
   const online = scheduler.serviceOnline;
   const time = (ms) => new Date(ms).toLocaleString();
   const stopping = scheduler.mode !== "running" && scheduler.recent[0]?.status === "running";
-  const status = stopping ? `${scheduler.mode} · finishing current attempt` : scheduler.mode;
+  const change = scheduler.stateChange;
+  const recovery = scheduler.mode === "running" && change?.reason === "rpc-13-cooldown";
+  const suspended = scheduler.mode === "paused" && ["scheduler", "browser-guard"].includes(change?.origin);
+  const status = stopping
+    ? `${scheduler.mode} · finishing current attempt`
+    : suspended
+      ? "suspended"
+      : recovery
+        ? cooldown(scheduler)
+          ? "cooling down"
+          : "awaiting recovery attempt"
+        : scheduler.mode;
   const next = scheduler.nextExecutionMs;
   const controls = scheduler.controls
     ? `<div class="controls">
@@ -232,9 +266,17 @@ function schedulerPanel() {
       ${metric("Completed searches", count(completed), requests ? `${Math.round(100 * (completed / requests))}% of calendar requests completed a job` : "No calendar requests in the past 24 hours")}
       ${metric("Date coverage", `${count(totals.coveredDates ?? 0)}/${count(totals.requestedDates ?? 0)}`, totals.meanResponseMs == null ? "Response time unavailable" : `${(totals.meanResponseMs / 1000).toFixed(1)} s mean response`)}
     </div>
+    ${
+      change
+        ? `<p>${escape(schedulerReason(change.reason))}${change.detail ? ` · ${escape(change.detail)}` : ""} <small>${escape(change.origin)} · ${escape(time(change.atMs))}${change.attemptId ? ` · Attempt #${change.attemptId}` : ""}</small></p>`
+        : `<p>${escape(scheduler.mode)} · Previous state change had no recorded reason or origin.</p>`
+    }
+    ${cooldown(scheduler) ? `<p>Provider cooldown until ${escape(time(scheduler.cooldownUntilMs))}</p>` : ""}
+    ${scheduler.mode !== "running" ? "<p>Next execution requires Start monitoring.</p>" : ""}
     <p>Past 24 hours · ${count(totals.airportLookups ?? 0)} airport lookups · ${count(totals.metadataRequests ?? 0)} airport metadata requests · ${count(totals.assetRequests ?? 0)} assets · ${count(totals.documentRequests ?? 0)} documents · ${count(totals.policyRequests ?? 0)} policy checks · ${count(totals.unmeteredAttempts ?? 0)} attempts with incomplete request counts</p>
     <p>${count(totals.tabStarts ?? 0)} tab setups · ${count(totals.reusedTabs ?? 0)} retained-tab attempts · ${count(totals.browserStarts ?? 0)} Chromium startups${totals.meanSetupMs == null ? "" : ` · ${(totals.meanSetupMs / 1000).toFixed(1)} s mean setup`}</p>
-    ${online && scheduler.mode === "running" ? `<p>${next && next > state.now ? `Next attempt no earlier than ${escape(time(next))}` : "Waiting for eligible work"}</p>` : ""}
+    ${online && scheduler.mode === "running" ? `<p>${next && next > state.now ? `Next attempt no earlier than ${escape(time(next))}` : next ? "Calendar work is eligible now." : "Waiting for an eligible destination."}</p>` : ""}
+    ${scheduler.stateHistory?.length ? `<details><summary>Monitoring state history</summary><ul class="list">${scheduler.stateHistory.map((row) => `<li><strong>${escape(schedulerReason(row.reason))}</strong><small>${escape(row.origin)} · ${escape(time(row.atMs))}${row.detail ? ` · ${escape(row.detail)}` : ""}</small></li>`).join("")}</ul></details>` : ""}
     ${
       scheduler.recentDeals?.length
         ? `<details><summary>Recorded deals</summary><ul class="list">${scheduler.recentDeals
@@ -254,7 +296,7 @@ function schedulerPanel() {
               (row) => `<li><div>
       <strong>${escape(row.destination)} · ${row.nights} nights</strong>
       <small>${dateLabel(row.departureFrom)}–${dateLabel(row.departureThrough)} · ${escape(time(row.startedAtMs))}</small>
-      </div><small>${escape(row.status)}${row.coveredDates == null ? "" : ` · ${row.coveredDates}/${row.coveredDates + row.missingDates} dates`}${row.failure ? ` · ${escape(row.failure)}` : ""}${row.navigationReason ? ` · ${escape(row.navigationReason)}` : ""}</small></li>`,
+      </div><small>${escape(row.status)}${row.coveredDates == null ? "" : ` · ${row.coveredDates}/${row.coveredDates + row.missingDates} dates`}${row.failure ? ` · ${escape(row.failure)}` : ""}${row.rpcCode != null ? ` · RPC ${row.rpcCode}` : ""}${row.navigationReason ? ` · ${escape(row.navigationReason)}` : ""}</small></li>`,
             )
             .join("")}</ul>`
         : empty("No scheduler attempts recorded.")
