@@ -389,6 +389,7 @@ test("monitoring controls require an online service, honor same-origin checks an
     (
       await post("/api/scheduler/limits", {
         dailyAttempts: 48,
+        workerCount: 5,
         minimumGapMs: 60_000,
         reuseRouteSessions: true,
       })
@@ -407,6 +408,7 @@ test("monitoring controls require an online service, honor same-origin checks an
     assert.equal(reopened.scheduler().controls, false);
     assert.equal(reopened.scheduler().limits.reuseRouteSessions, true);
     assert.equal(reopened.scheduler().limits.dailyAttempts, 48);
+    assert.equal(reopened.scheduler().limits.workerCount, 5);
     assert.equal(reopened.scheduler().limits.minimumGapMs, 60_000);
   } finally {
     reopened.close();
@@ -443,12 +445,15 @@ test("Chromium operates all three monitoring controls on a local dashboard witho
     await cap.fill("48");
     const gapInput = page.getByLabel("Seconds between attempts");
     await gapInput.fill("60");
+    const workerCount = page.getByLabel("Calendar workers");
+    await workerCount.fill("2");
     assert.notEqual(await estimate.textContent(), initialEstimate);
     await page.getByRole("button", { name: "Save monitoring limits" }).click();
     await page.getByText("Monitoring limits saved.", { exact: true }).waitFor();
     await page.reload();
     assert.equal(await cap.inputValue(), "48");
     assert.equal(await gapInput.inputValue(), "60");
+    assert.equal(await workerCount.inputValue(), "2");
     await page.getByRole("link", { name: "Search queue", exact: true }).click();
     state.store.holdProvider("google-flights-passive", 60_000, state.clock());
     await page.reload();

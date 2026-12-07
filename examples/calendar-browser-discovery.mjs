@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { attachEndpoint } from "../src/attach.ts";
@@ -7,6 +8,7 @@ import { calendarRequestSchema, epochDay } from "../src/flights/calendar/model.t
 import { parseCalendarResponse } from "../src/flights/calendar/parser.ts";
 import { DEFAULT_FLIGHT_COOLDOWN_MS } from "../src/flights/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
+import { getMonitoringLimits, reserveCalendarSend } from "../src/flights/watch/scheduler-control.ts";
 import { configureCalendar, continueCalendar } from "./calendar-browser-controls.mjs";
 import { calendarRequestFromForm } from "./passive-calendar.mjs";
 
@@ -246,12 +248,22 @@ async function run(file, watchId, from, through, nights, mode, next) {
   let release;
   let handoff;
   let active = true;
+  const target = process.env.FARE_ATLAS_WORKER_TARGET;
+  const workerUrl = process.env.FARE_ATLAS_WORKER_URL;
+  let attemptId = Number(process.env.FARE_ATLAS_WORKER_ATTEMPT);
+  const scheduler = target ? new DatabaseSync(file) : undefined;
+  scheduler?.exec("PRAGMA busy_timeout=5000");
+  const schedulerReady = () =>
+    !scheduler ||
+    (scheduler.prepare("SELECT mode FROM calendar_scheduler WHERE id=1").get()?.mode === "running" &&
+      Boolean(scheduler.prepare("SELECT 1 FROM calendar_scheduler_claims WHERE attempt_id=?").get(attemptId)) &&
+      !((store.providerTiming(provider).cooldownUntilMs ?? 0) > Date.now()));
   const trace = process.env.API_ANYTHING_CALENDAR_DRIVER_TRACE === "1";
   const report = (entry) => {
     if (trace) console.error(JSON.stringify(entry));
   };
   try {
-    release = await store.claimProvider(provider);
+    release = await store.claimProvider(target ? `calendar-tab-${target.toLowerCase()}` : provider);
     if (!release) throw new Error("Another browser discovery is in progress.");
     let watch = store.watches.list().find((entry) => entry.id === watchId);
     if (watch?.adults !== 1 || watch.cabin !== "economy" || watch.currency !== "USD")
@@ -270,6 +282,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
     const timing = store.providerTiming(provider);
     if ((timing.cooldownUntilMs ?? 0) > now || now - (timing.lastCheckedAtMs ?? 0) < watch.minIntervalMs)
       throw new Error("Provider is cooling down or pacing.");
+    if (!schedulerReady()) throw new Error("Provider is cooling down or scheduler is stopped.");
     let permitted = await policies(() => policyRequests++);
     let policyCheckedAt = Date.now();
     let retained = false;
@@ -284,8 +297,8 @@ async function run(file, watchId, from, through, nights, mode, next) {
       throw new Error("Landing or calendar request did not pass the access instructions.");
     browser = await chromium.connectOverCDP(await attachEndpoint(), { noDefaults: true, timeout: 5000 });
     const pages = browser.contexts().flatMap((entry) => entry.pages());
-    [page] = pages;
-    if (pages.length !== 1 || page.url() !== "about:blank")
+    page = target ? pages.find((item) => item.url() === workerUrl) : pages.length === 1 ? pages[0] : undefined;
+    if (!page || (target ? !/^about:blank#fare-atlas-[a-f0-9-]{36}$/.test(workerUrl) : page.url() !== "about:blank"))
       throw new Error("Start a fresh dedicated Chromium tab at about:blank.");
     job = store.watches.queuePassiveWindow(watchId, selected, provider, now);
     const jobState = () => store.watches.job(job.jobId);
@@ -308,6 +321,8 @@ async function run(file, watchId, from, through, nights, mode, next) {
     };
     narrow();
     cdp = await page.context().newCDPSession(page);
+    if (target && (await cdp.send("Target.getTargetInfo")).targetInfo.targetId !== target)
+      throw new Error("Guarded tab identity mismatch.");
     const { frameTree } = await cdp.send("Page.getFrameTree");
     const mainFrame = frameTree.frame.id;
     let lastLandingCommit = Date.now();
@@ -374,8 +389,15 @@ async function run(file, watchId, from, through, nights, mode, next) {
               denied === "robots-disallow" || denied === "robots-unavailable"
                 ? `Navigation stopped by ${denied}.`
                 : refusedNavigation(url);
+          if (topLevel && stop && scheduler)
+            scheduler.prepare("UPDATE calendar_scheduler SET mode='paused' WHERE id=1 AND mode='running'").run();
           if (topLevel && handoff) handoff.navigation = documentKind(url);
           decision(false, denied ?? "application-resource-redirect");
+          await fail();
+          return;
+        }
+        if (!schedulerReady()) {
+          decision(false, "application-provider-hold");
           await fail();
           return;
         }
@@ -404,6 +426,8 @@ async function run(file, watchId, from, through, nights, mode, next) {
           else
             stop =
               documents >= 2 && landingRequest(url) ? "Landing navigation budget exhausted." : refusedNavigation(url);
+          if (stop && scheduler)
+            scheduler.prepare("UPDATE calendar_scheduler SET mode='paused' WHERE id=1 AND mode='running'").run();
           reason = documents >= 2 ? "application-document-budget" : "application-landing-path-or-parameters";
         } else if (!stop && google && url.pathname === `${rpc}GetCalendarPicker` && method === "POST") {
           const request = calendarRequestFromForm(event.request.postData, "USD");
@@ -423,13 +447,28 @@ async function run(file, watchId, from, through, nights, mode, next) {
             (!anchor || coversCalendarAnchor(request, anchor)) &&
             epochDay(request.departure.from) >= today &&
             epochDay(request.departure.through) + request.nights <= today + watch.bookingHorizonDays;
-          if (admit) sent++;
           reason =
             sent > 0
               ? "application-calendar-budget"
               : !matchesCalendar(request, goal) || (anchor && !coversCalendarAnchor(request, anchor))
                 ? "application-calendar-request-mismatch"
                 : "application-watch-horizon";
+          if (admit && scheduler) {
+            admit = reserveCalendarSend(
+              scheduler,
+              Date.now(),
+              Math.max(getMonitoringLimits(scheduler).minimumGapMs, watch.minIntervalMs),
+              provider,
+              attemptId,
+            );
+            if (!admit) reason = "application-shared-calendar-pacing";
+          }
+          if (admit) {
+            sent++;
+            scheduler
+              ?.prepare("UPDATE calendar_scheduler_workers SET state='collecting' WHERE attempt_id=?")
+              .run(attemptId);
+          }
         } else if (!stop && isAirportLookup(url, method, event.request.postData, phase)) {
           admit = auxiliary < 6;
           if (admit) auxiliary++;
@@ -454,6 +493,10 @@ async function run(file, watchId, from, through, nights, mode, next) {
             ? `Unsupported supporting Flights operation: ${operation}.`
             : "Unrecognized supporting Flights RPC.";
           reason = "application-unapproved-supporting-rpc";
+        }
+        if (admit && !schedulerReady()) {
+          admit = false;
+          reason = "application-provider-hold";
         }
         decision(admit, admit ? undefined : reason);
         await (admit ? cdp.send("Fetch.continueRequest", { requestId }) : fail());
@@ -574,12 +617,13 @@ async function run(file, watchId, from, through, nights, mode, next) {
       sent = auxiliary = assets = documents = policyRequests = 0;
       job = undefined;
       phase = "retained preflight";
+      if (scheduler) attemptId = Number(work.attemptId);
       check();
       if (await visibleChallenge(page)) {
         store.holdProvider(provider, 600_000);
         throw new Error("Browser access challenge.");
       }
-      release = await store.claimProvider(provider);
+      release = await store.claimProvider(target ? `calendar-tab-${target.toLowerCase()}` : provider);
       if (!release) throw new Error("Another browser discovery is in progress.");
       const candidate = store.watches.list().find((entry) => entry.id === work.watchId);
       if (
@@ -601,6 +645,7 @@ async function run(file, watchId, from, through, nights, mode, next) {
         departure: { from: work.from, through: work.through },
         nights: work.nights,
       });
+      if (!schedulerReady()) throw new Error("Provider is cooling down or scheduler is stopped.");
       if (now - policyCheckedAt >= 15 * 60_000) {
         permitted = await policies(() => policyRequests++);
         policyCheckedAt = Date.now();
@@ -691,11 +736,13 @@ async function run(file, watchId, from, through, nights, mode, next) {
   } finally {
     // End this dedicated tab while the guard is still attached.
     if (cdp) {
-      if (mode === "--missing" && !stop) await cdp.send("Target.createTarget", { url: "about:blank" }).catch(() => {});
+      if (!target && mode === "--missing" && !stop)
+        await cdp.send("Target.createTarget", { url: "about:blank" }).catch(() => {});
       await cdp.send("Page.close").catch(() => {});
     }
     await browser?.close().catch(() => {});
     release?.();
+    scheduler?.close();
     store.close();
   }
 }

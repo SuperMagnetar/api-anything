@@ -1688,3 +1688,60 @@ for the current operation to finish. Only the Fare Atlas monitor was
 restarted. The pre-deployment SQLite and systemd configuration backup is
 `/home/api/.local/state/fare-atlas/backups/chromium-158-6Gm2tdvQ/`.
 No live airfare requests were added for browser verification.
+
+### Concurrent calendar workers
+
+**Settings → Monitoring limits → Calendar workers** accepts one through
+five. A missing setting defaults to one. The scheduler groups eligible
+work for one destination and gives each concurrent worker its own
+10–14-night duration. A worker retains its priced tab across compatible
+windows when route reuse is enabled. Bounded `once` runs remain
+single-worker.
+
+The implementation reuses the existing `Permits` from `src/jobs.ts`,
+Playwright pages and CDP sessions, and the passive hybrid collector.
+[Playwright pages](https://playwright.dev/docs/pages) provides separate
+tabs in one browser context. [p-limit](https://github.com/sindresorhus/p-limit)
+addresses promise concurrency, and [Piscina](https://piscinajs.dev/)
+addresses CPU work in Node threads. The local permit and existing
+SQLite transactions cover this scheduler's I/O and capacity control
+without adding a dependency.
+
+The scheduler owns the provider lock for the active group. Each
+worker's guard and collector verify and attach to the exact Chromium
+target. SQLite atomically reserves the attempt, a unique request and
+duration, and its worker slot. The shared pacer starts operations within
+the global and destination budgets. Calendar POSTs have a separate
+atomic send gate that checks the same global interval, the watch's
+minimum interval, the live claim, and the persistent provider cooldown.
+A request that cannot acquire the send slot stays blocked. Pause and
+provider suspension prevent further admissions. Closing a failed
+worker removes its guarded target. If target closure cannot be
+verified, the scheduler closes the owned browser to preserve the guard.
+
+Completed windows are checkpointed by destination sweep, with their
+request scope and dates, even if an earlier duration still needs a
+retry. A restart clears only transient claims and records interrupted
+attempts. Observations and completed coverage remain in SQLite. The
+Monitoring panel shows active worker count, assigned dates and
+durations, and preparation or collection state.
+
+The Chrome for Testing 158 benchmark used a local HTTP fixture with a
+350 ms response delay, ten calendar requests, and a single scaled
+pacer per run. Each worker read the body from its own CDP target and
+parsed the expected price. Closing one tab left sibling tabs connected.
+A separate localhost smoke test attached five actual passive collector
+subprocesses to five designated targets in the shared browser.
+
+| Workers | Peak in flight | Calendar / document requests | Readable | Elapsed | Peak Chromium RSS |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 10 / 1 | 10/10 | 4.21 s | 1,503 MiB |
+| 2 | 2 | 10 / 2 | 10/10 | 2.48 s | 1,549 MiB |
+| 5 | 5 | 10 / 5 | 10/10 | 1.68 s | 1,909 MiB |
+
+Elapsed time includes local browser startup. RSS sums Chromium process
+RSS and can count shared pages more than once. The localhost results
+measure overlap and response attribution with accelerated fixture
+pacing. Live throughput depends on the configured external gap and
+provider response times. No additional live airfare requests were made,
+and the deployed monitor was left on its running build.

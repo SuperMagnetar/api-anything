@@ -6,6 +6,7 @@ export const schedulerLimits = {
   minimumAllowedGapMs: 30_000,
   dailyAttempts: 24,
   maximumDailyAttempts: 480,
+  maximumWorkerCount: 5,
   heartbeatMaxAgeMs: 15_000,
   minimumRefreshDays: { high: 7, normal: 10, low: 14 },
 };
@@ -13,6 +14,7 @@ export const monitoringLimitsSchema = z.object({
   dailyAttempts: z.number().int().min(1).max(schedulerLimits.maximumDailyAttempts),
   minimumGapMs: z.number().int().multipleOf(1000).min(schedulerLimits.minimumAllowedGapMs).max(86_400_000),
   reuseRouteSessions: z.boolean(),
+  workerCount: z.number().int().min(1).max(schedulerLimits.maximumWorkerCount).optional(),
 });
 export type SchedulerMode = "stopped" | "paused" | "running";
 
@@ -39,6 +41,23 @@ export function initScheduler(db: DatabaseSync) {
       id INTEGER PRIMARY KEY CHECK (id = 1), heartbeat_ms INTEGER NOT NULL
     );
     INSERT OR IGNORE INTO calendar_scheduler_service VALUES (1, 0);
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_wire (
+      id INTEGER PRIMARY KEY CHECK (id = 1), sent_ms INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO calendar_scheduler_wire VALUES (1, 0);
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_claims (
+      attempt_id INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, nights INTEGER NOT NULL, job_key TEXT NOT NULL UNIQUE,
+      UNIQUE(watch_id, nights)
+    );
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_window_done (
+      watch_id TEXT NOT NULL, cycle TEXT NOT NULL, window_index INTEGER NOT NULL, request TEXT NOT NULL,
+      PRIMARY KEY(watch_id, cycle, window_index)
+    );
+    CREATE TABLE IF NOT EXISTS calendar_scheduler_workers (
+      slot INTEGER PRIMARY KEY, watch_id TEXT NOT NULL, nights INTEGER NOT NULL, attempt_id INTEGER NOT NULL,
+      state TEXT NOT NULL
+    );
+
   `);
 }
 
@@ -51,12 +70,14 @@ export function getMonitoringLimits(db: DatabaseSync) {
   return {
     ...schedulerLimits,
     reuseRouteSessions: false,
+    workerCount: 1,
     ...(row ? monitoringLimitsSchema.parse(JSON.parse(String(row.settings))) : {}),
   };
 }
 
 export function setMonitoringLimits(db: DatabaseSync, input: unknown) {
-  const settings = monitoringLimitsSchema.parse(input);
+  const selected = monitoringLimitsSchema.parse(input);
+  const settings = { ...selected, workerCount: selected.workerCount ?? getMonitoringLimits(db).workerCount };
   db.prepare(`
     INSERT INTO calendar_scheduler_limits VALUES (1, ?)
     ON CONFLICT(id) DO UPDATE SET settings=excluded.settings
@@ -94,6 +115,20 @@ export function monitoringPacedUntil(db: DatabaseSync) {
     .prepare("SELECT 1 FROM calendar_scheduler_attempts WHERE started_ms=? LIMIT 1")
     .get(next - dayMs);
   return legacyBudget ? 0 : next;
+}
+
+export function reserveCalendarSend(db: DatabaseSync, now: number, gapMs: number, provider: string, attemptId: number) {
+  return Boolean(
+    db
+      .prepare(`
+    UPDATE calendar_scheduler_wire SET sent_ms=?
+    WHERE id=1 AND sent_ms<=?
+      AND (SELECT mode FROM calendar_scheduler WHERE id=1)='running'
+      AND EXISTS(SELECT 1 FROM calendar_scheduler_claims WHERE attempt_id=?)
+      AND NOT EXISTS(SELECT 1 FROM flight_provider_cooldowns WHERE provider=? AND until_ms>?)
+  `)
+      .run(now, now - gapMs, attemptId, provider, now).changes,
+  );
 }
 
 export function schedulerStatus(db: DatabaseSync, now: number) {
@@ -159,5 +194,14 @@ export function schedulerStatus(db: DatabaseSync, now: number) {
     totals,
     recent,
     upcoming,
+    activeWorkers: db
+      .prepare(`
+      SELECT w.slot, w.watch_id AS watchId, w.nights, w.state,
+        a.started_ms AS startedAtMs, json_extract(a.request,'$.departure.from') AS departureFrom,
+        json_extract(a.request,'$.departure.through') AS departureThrough
+      FROM calendar_scheduler_workers w JOIN calendar_scheduler_attempts a ON a.id=w.attempt_id
+      WHERE a.result IS NULL ORDER BY w.slot
+    `)
+      .all(),
   };
 }

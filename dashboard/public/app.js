@@ -235,6 +235,8 @@ function schedulerPanel() {
     <p>Past 24 hours · ${count(totals.airportLookups ?? 0)} airport lookups · ${count(totals.metadataRequests ?? 0)} airport metadata requests · ${count(totals.assetRequests ?? 0)} assets · ${count(totals.documentRequests ?? 0)} documents · ${count(totals.policyRequests ?? 0)} policy checks · ${count(totals.unmeteredAttempts ?? 0)} attempts with incomplete request counts</p>
     <p>${count(totals.tabStarts ?? 0)} tab setups · ${count(totals.reusedTabs ?? 0)} retained-tab attempts · ${count(totals.browserStarts ?? 0)} Chromium startups${totals.meanSetupMs == null ? "" : ` · ${(totals.meanSetupMs / 1000).toFixed(1)} s mean setup`}</p>
     ${online && scheduler.mode === "running" ? `<p>${next && next > state.now ? `Next attempt no earlier than ${escape(time(next))}` : "Waiting for eligible work"}</p>` : ""}
+    ${scheduler.activeWorkers ? `<p>${scheduler.activeWorkers.length} / ${scheduler.limits.workerCount} calendar workers active</p>` : ""}
+    ${scheduler.activeWorkers?.length ? `<ul class="list">${scheduler.activeWorkers.map((worker) => `<li><strong>${escape(worker.watchId)} · ${worker.nights} nights</strong><small>${escape(worker.state)} · ${dateLabel(worker.departureFrom)}–${dateLabel(worker.departureThrough)}</small></li>`).join("")}</ul>` : ""}
     ${
       scheduler.recent.length
         ? `<ul class="list">${scheduler.recent
@@ -406,6 +408,7 @@ function monitoringSettings() {
     `<form id="monitoring-limits">
     <label>Attempts per rolling day<input type="number" name="dailyAttempts" min="1" max="${limits.maximumDailyAttempts}" value="${limits.dailyAttempts}" required></label>
     <label>Seconds between attempts<input type="number" name="gap" min="${limits.minimumAllowedGapMs / 1000}" max="86400" value="${limits.minimumGapMs / 1000}" required></label>
+    ${limits.maximumWorkerCount ? `<label>Calendar workers<input type="number" name="workerCount" min="1" max="${limits.maximumWorkerCount}" value="${limits.workerCount}" required></label>` : ""}
     <label><input type="checkbox" name="reuse" ${limits.reuseRouteSessions ? "checked" : ""}> Reuse a compatible priced calendar tab</label>
     <p><output id="monitoring-estimate" aria-live="polite">${refreshEstimate(limits.dailyAttempts, limits.minimumGapMs / 1000)}</output>
     <small>Full booking horizons for enabled supported watches. Search time, retries, and cooldowns can extend this estimate.</small></p>
@@ -656,6 +659,7 @@ document.addEventListener("submit", async (event) => {
         dailyAttempts: Number(fields.get("dailyAttempts")),
         minimumGapMs: Number(fields.get("gap")) * 1000,
         reuseRouteSessions: fields.has("reuse"),
+        workerCount: Number(fields.get("workerCount") ?? 1),
       });
       await load();
       notify("Monitoring limits saved.");

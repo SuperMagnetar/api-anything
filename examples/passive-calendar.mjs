@@ -95,7 +95,9 @@ async function collect(db, currency) {
   if (currency !== "USD" || !db || !statSync(db).isFile())
     throw Error("Usage: node --import tsx examples/passive-calendar.mjs EXISTING_DB USD");
   const endpoint = await attachEndpoint();
-  const release = await claim(attachLock(new URL(endpoint).host), 1000);
+  const target = process.env.FARE_ATLAS_WORKER_TARGET;
+  if (target && !/^[a-f0-9]{32}$/i.test(target)) throw Error("Invalid scheduler tab ID.");
+  const release = await claim(attachLock(new URL(endpoint).host + (target ? `-${target}` : "")), 1000);
   if (!release) throw Error("The DevTools endpoint is in use.");
   const socket = new WebSocket(endpoint);
   const pending = new Map();
@@ -373,8 +375,9 @@ async function collect(db, currency) {
     });
     const { targetInfos } = await send("Target.getTargets");
     const tabs = targetInfos.filter(({ type }) => type === "page");
-    if (tabs.length !== 1) throw Error("Use a dedicated Chromium profile with exactly one open tab.");
-    ({ sessionId: session } = await send("Target.attachToTarget", { targetId: tabs[0].targetId, flatten: true }));
+    const tab = target ? tabs.find(({ targetId }) => targetId === target) : tabs.length === 1 ? tabs[0] : undefined;
+    if (!tab) throw Error("The designated Chromium collection tab was not found.");
+    ({ sessionId: session } = await send("Target.attachToTarget", { targetId: tab.targetId, flatten: true }));
     store = new FlightStore(db);
     if (trace || dom) await send("Page.enable", {}, session);
     await send(

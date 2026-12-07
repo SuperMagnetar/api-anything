@@ -40,8 +40,8 @@ export class SchedulerState {
   lastAttemptEnd() {
     return monitoringLastAttemptEnd(this.db);
   }
-  budgetUntil(now, limit) {
-    return monitoringBudgetUntil(this.db, now, limit);
+  budgetUntil(now, limit, watchId) {
+    return monitoringBudgetUntil(this.db, now, limit, watchId);
   }
   pace(until) {
     this.db.prepare("UPDATE calendar_scheduler SET next_ms = MAX(next_ms, ?) WHERE id = 1").run(until);
@@ -68,6 +68,28 @@ export class SchedulerState {
         })),
     };
   }
+  completedWindows(watchId, cycle) {
+    const saved = new Map(
+      this.db
+        .prepare(`
+      SELECT window_index, request FROM calendar_scheduler_window_done WHERE watch_id=? AND cycle=?
+    `)
+        .all(watchId, cycle)
+        .map((row) => [row.window_index, JSON.parse(row.request)]),
+    );
+    return (request, index) => {
+      const prior = saved.get(index);
+      return (
+        prior &&
+        ["origin", "destination", "cabin", "adults", "currency", "nights"].every(
+          (key) => prior[key] === request[key],
+        ) &&
+        prior.departure.through === request.departure.through &&
+        prior.departure.from <= request.departure.from
+      );
+    };
+  }
+
   work(watches, now) {
     const inactive = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'airfare_dashboard_archived'").get()
       ? new Set(
@@ -104,7 +126,16 @@ export class SchedulerState {
         const cycle = completed ? day : (old?.cycle ?? day);
         const plan = windows(watch, cycle);
         const cursor = completed ? 0 : Math.max(old?.cursor ?? 0, 0);
-        const index = plan.findIndex((r, i) => i >= cursor && r.departure.through >= day);
+        const recorded = this.completedWindows(watch.id, cycle);
+        const index = plan.findIndex(
+          (r, i) =>
+            i >= cursor &&
+            r.departure.through >= day &&
+            !recorded(
+              { ...r, departure: { ...r.departure, from: r.departure.from > day ? r.departure.from : day } },
+              i,
+            ),
+        );
         const request = plan[index];
         if (request && request.departure.from < day) request.departure.from = day;
         return {
@@ -142,12 +173,36 @@ export class SchedulerState {
       .run(work.watch.id, work.cycle, cursor, repeat ? work.tried + 1 : 0, due, now);
     return due;
   }
-  begin(work, now, gap = 0) {
+  begin(work, now, gap = 0, slot, limits) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (
+        limits &&
+        (this.mode() !== "running" ||
+          this.nextAt() > now ||
+          this.budgetUntil(now, limits.dailyAttempts) ||
+          this.budgetUntil(now, work.watch.maxCalendarSearches, work.watch.id))
+      ) {
+        this.db.exec("ROLLBACK");
+        return undefined;
+      }
       const id = this.db
         .prepare("INSERT INTO calendar_scheduler_attempts(watch_id, started_ms, request) VALUES (?, ?, ?)")
         .run(work.watch.id, now, JSON.stringify(work.request)).lastInsertRowid;
+      if (slot !== undefined) {
+        const claim = this.db
+          .prepare(`
+          INSERT INTO calendar_scheduler_claims VALUES (?,?,?,?) ON CONFLICT DO NOTHING
+        `)
+          .run(id, work.watch.id, work.request.nights, JSON.stringify(work.request));
+        if (!claim.changes) {
+          this.db.exec("ROLLBACK");
+          return undefined;
+        }
+        this.db
+          .prepare("INSERT OR REPLACE INTO calendar_scheduler_workers VALUES (?,?,?,?,?)")
+          .run(slot, work.watch.id, work.request.nights, id, "preparing");
+      }
       if (gap) this.pace(now + gap);
       this.db.exec("COMMIT");
       return Number(id);
@@ -156,13 +211,37 @@ export class SchedulerState {
       throw error;
     }
   }
-  finish(id, result) {
-    this.db.prepare("UPDATE calendar_scheduler_attempts SET result=? WHERE id=?").run(JSON.stringify(result), id);
+  finish(id, result, work) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("UPDATE calendar_scheduler_attempts SET result=? WHERE id=?").run(JSON.stringify(result), id);
+      if (work && (result.status === "complete" || result.status === "cached")) {
+        this.db
+          .prepare(`
+          INSERT OR REPLACE INTO calendar_scheduler_window_done VALUES (?,?,?,?)
+        `)
+          .run(work.watch.id, work.cycle, work.index, JSON.stringify(work.request));
+      }
+      this.db.prepare("DELETE FROM calendar_scheduler_claims WHERE attempt_id=?").run(id);
+      this.db.prepare("DELETE FROM calendar_scheduler_workers WHERE attempt_id=?").run(id);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   recover() {
-    this.db
-      .prepare("UPDATE calendar_scheduler_attempts SET result=? WHERE result IS NULL")
-      .run(JSON.stringify({ status: "interrupted" }));
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec("DELETE FROM calendar_scheduler_workers; DELETE FROM calendar_scheduler_claims;");
+      this.db
+        .prepare("UPDATE calendar_scheduler_attempts SET result=? WHERE result IS NULL")
+        .run(JSON.stringify({ status: "interrupted" }));
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
   comparisons(store, watch, jobId, now) {
     const job = store.watches.job(jobId);

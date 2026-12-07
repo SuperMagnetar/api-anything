@@ -7,6 +7,7 @@ import { routeKey } from "../examples/calendar-scheduler.mjs";
 import { provider, SchedulerState, windows } from "../examples/calendar-scheduler-state.mjs";
 import { epochDay } from "../src/flights/calendar/model.ts";
 import { FlightStore } from "../src/flights/storage.ts";
+import { reserveCalendarSend, schedulerStatus } from "../src/flights/watch/scheduler-control.ts";
 import { runAuthorizedVerification } from "../src/flights/watch/verify.ts";
 
 function setup(t, overrides = {}) {
@@ -321,5 +322,63 @@ test("operational refresh starts after the final window and a transient retry st
     assert.equal(state.status().watches[0].due_ms, delayed.next + 10 * 86_400_000);
   } finally {
     state.close();
+  }
+});
+
+test("workers atomically claim durations and share a persistent send gate", (t) => {
+  const { file, store, watch } = setup(t);
+  const left = new SchedulerState(file);
+  const right = new SchedulerState(file);
+  const now = Date.parse("2027-02-01T12:00Z");
+  try {
+    left.control("running");
+    const work = left.work([watch], now)[0];
+    const first = left.begin(work, now, 30000, 10, left.limits());
+    assert.ok(first);
+    assert.equal(right.begin(work, now + 1, 30000, 10, right.limits()), undefined);
+    assert.equal(right.begin(work, now + 30000, 30000, 10, right.limits()), undefined);
+    const second = right.begin(
+      { ...work, request: windows(watch, work.cycle)[1] },
+      now + 30000,
+      30000,
+      11,
+      right.limits(),
+    );
+    assert.ok(second);
+    assert.equal(schedulerStatus(left.db, now).activeWorkers.length, 2);
+    assert.equal(reserveCalendarSend(left.db, now + 30000, 30000, provider, first), true);
+    assert.equal(reserveCalendarSend(right.db, now + 30001, 30000, provider, second), false);
+    store.holdProvider(provider, 60000, now + 30001);
+    assert.equal(reserveCalendarSend(right.db, now + 60000, 30000, provider, second), false);
+    assert.equal(reserveCalendarSend(right.db, now + 90002, 30000, provider, second), true);
+    left.control("paused");
+    assert.equal(reserveCalendarSend(right.db, now + 125000, 30000, provider, second), false);
+    left.control("running");
+    left.finish(first, { status: "complete", sent: 1 });
+    assert.equal(schedulerStatus(right.db, now).activeWorkers.length, 1);
+    right.recover();
+    assert.equal(schedulerStatus(left.db, now).activeWorkers.length, 0);
+    assert.equal(reserveCalendarSend(right.db, now + 130000, 30000, provider, second), false);
+  } finally {
+    left.close();
+    right.close();
+  }
+});
+
+test("out-of-order window completion survives restart and is skipped once the earlier window finishes", (t) => {
+  const { file, watch } = setup(t);
+  const now = Date.parse("2027-02-01T12:00Z");
+  const state = new SchedulerState(file);
+  const first = state.work([watch], now)[0];
+  const second = { ...first, index: 1, request: windows(watch, first.cycle)[1] };
+  state.finish(state.begin(second, now), { status: "complete" }, second);
+  state.close();
+  const reopened = new SchedulerState(file);
+  try {
+    assert.equal(reopened.work([watch], now)[0].index, 0);
+    reopened.advance(first, now, false);
+    assert.equal(reopened.work([watch], now)[0].index, 2);
+  } finally {
+    reopened.close();
   }
 });
