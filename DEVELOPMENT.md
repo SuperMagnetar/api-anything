@@ -1940,3 +1940,13 @@ cannot override a manual stop or pause. The dashboard displays the
 reason and origin, the current cooldown and next eligible time, and
 recent state changes and RPC codes. Legacy transitions remain
 unattributed.
+
+Deployed the recovery change on December 6, 2026 with both Fare Atlas
+services restarted and monitoring still stopped. SQLite integrity
+passed, and all rows in the existing tables except the service
+heartbeat matched the pre-deployment backup. The dashboard showed
+83 attempts, zero workers and RPC 13 on the prior attempt. The backup
+is at
+`/home/api/.local/state/fare-atlas/backups/scheduler-recovery-txy4GyU7/`.
+All 37 focused local regressions passed. No live airfare requests were
+made.

@@ -10,6 +10,7 @@ import { chromium } from "playwright-core";
 import { dashboardServer } from "../dashboard/server.js";
 import { DashboardState } from "../dashboard/state.js";
 import { browserChoice } from "../src/browser.js";
+import { schedulerControl } from "../src/flights/watch/scheduler-control.js";
 
 async function fixture(t: TestContext, demo: boolean, schedulerControls = false) {
   const dir = mkdtempSync(join(tmpdir(), "flight-dashboard-test-"));
@@ -374,6 +375,12 @@ test("monitoring controls require an online service, honor same-origin checks an
   const { get, post, state, file } = await fixture(t, false, true);
   const db = new DatabaseSync(file);
   t.after(() => db.close());
+  state.store.watches.save({
+    id: "okc-cph",
+    destination: "CPH",
+    discoveryThresholds: { absoluteMaxMinor: 60000 },
+    alertThresholds: { absoluteMaxMinor: 60000 },
+  });
   assert.equal((await (await get()).json()).scheduler.mode, "stopped");
   assert.equal(
     (
@@ -404,6 +411,17 @@ test("monitoring controls require an online service, honor same-origin checks an
   assert.equal(running.mode, "running");
   const startedAgain = await (await post("/api/scheduler", { mode: "running" })).json();
   assert.deepEqual(startedAgain.stateHistory, running.stateHistory);
+  const cooldownEnd = state.clock() + 600_000;
+  state.store.holdProvider("google-flights-passive", 600_000, state.clock());
+  schedulerControl(db, "running", "scheduler", "rpc-13-cooldown", {
+    atMs: state.clock(),
+    detail: "HTTP 200 · RPC 13 (internal error)",
+    retryAtMs: cooldownEnd,
+  });
+  const recovering = (await (await get()).json()).scheduler;
+  assert.equal(recovering.stateChange.reason, "rpc-13-cooldown");
+  assert.equal(recovering.stateChange.origin, "scheduler");
+  assert.equal(recovering.nextExecutionMs, cooldownEnd);
   assert.equal((await post("/api/scheduler", { mode: "paused" })).status, 200);
   const paused = (await (await get()).json()).scheduler;
   assert.equal(paused.stateChange.reason, "manual-pause");
