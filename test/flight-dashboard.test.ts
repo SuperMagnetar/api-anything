@@ -493,3 +493,119 @@ test("Chromium operates all three monitoring controls on a local dashboard witho
     await browser.close();
   }
 });
+
+test("Matrix dashboard labels group estimates, verified cents and live alerts separately", async (t) => {
+  const executablePath = browserChoice()?.bin;
+  if (!executablePath) return t.skip("Chromium is unavailable");
+  const { state, url, file } = await fixture(t, false);
+  const { collectMatrix } = await import("../dashboard/matrix-collect.js");
+  const { destinationWatch } = await import("../dashboard/destinations.js");
+  const watch = state.store.watches.save({
+    ...destinationWatch("DGO"),
+    adults: 3,
+    bookingHorizonDays: 1,
+    secondaryAirports: [],
+    maxComparisons: 1,
+    discoveryThresholds: { absoluteMaxMinor: 74000 },
+    alertThresholds: { absoluteMaxMinor: 74000 },
+  });
+  let now = Date.parse("2026-12-05T21:59:00Z");
+  const departure = "2026-12-05";
+  const leg = (origin: string, destination: string, date: string) => ({
+    origin: { code: origin },
+    destination: { code: destination },
+    departure: `${date}T12:00-06:00`,
+    flights: ["AA111"],
+  });
+  await collectMatrix(
+    file,
+    watch.id,
+    departure,
+    new AbortController().signal,
+    async (args) => {
+      const base = { version: 1, backend: "matrix", currency: "USD", complete: true, command: args[0] };
+      if (args[0] === "calendar")
+        return JSON.stringify({
+          ...base,
+          results: [
+            {
+              departure,
+              currency: "USD",
+              row: {
+                date: 5,
+                tripDuration: { options: [{ tripLength: 10, minPrice: "USD740.00", solutionCount: 1 }] },
+              },
+            },
+          ],
+        });
+      return JSON.stringify({
+        ...base,
+        results: [
+          {
+            cabin: "COACH",
+            rows: [
+              {
+                currency: "USD",
+                row: {
+                  passengerCount: 3,
+                  displayTotal: "USD2219.04",
+                  itinerary: { slices: [leg("OKC", "DGO", departure), leg("DGO", "OKC", "2026-12-15")] },
+                },
+              },
+            ],
+          },
+        ],
+      });
+    },
+    {
+      verify: true,
+      now: () => now,
+      wait: async (ms) => {
+        now += ms;
+      },
+    },
+  );
+  const snapshot = state.snapshot(watch.id);
+  assert.equal(snapshot.alerts.length, 1);
+  assert.equal(snapshot.matrixAttempts, 2);
+  assert.equal(snapshot.alerts[0].provider, "ita-matrix");
+  assert.equal(snapshot.alerts[0].synthetic, false);
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.route("**/*", (route) =>
+      route.request().url().startsWith(`${url}/`) && route.request().method() === "GET"
+        ? route.continue()
+        : route.abort(),
+    );
+    let completed = false;
+    await page.route(`${url}/api/state**`, async (route) => {
+      if (completed) return route.continue();
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), matrixSummaries: [] } });
+    });
+    await page.goto(url);
+    await page.locator("#watch-picker").selectOption(watch.id);
+    await page.locator('button.cell[data-pair="2026-12-05/2026-12-15"]').waitFor();
+    const cell = page.locator('button.cell[data-pair="2026-12-05/2026-12-15"]');
+    assert.match(await page.locator("main").innerText(), /Manual Matrix · 2 \/ 6 attempts/);
+    assert.match(await cell.innerText(), /≈\$2,220/);
+    assert.match((await cell.getAttribute("title")) ?? "", /estimated group.*\$740.00 per adult/);
+    const comparison = page.locator("tr").filter({ hasText: "ita-matrix" }).filter({ hasText: "verified" }).first();
+    assert.match(await comparison.innerText(), /\$2,219\.04/);
+    await page.getByRole("link", { name: "Alerts", exact: true }).click();
+    await page.getByRole("heading", { name: "Alert history" }).waitFor();
+    assert.match(await page.locator("main").innerText(), /ita-matrix/);
+    assert.match(await page.locator("main").innerText(), /\$2,219\.04/);
+    completed = true;
+    await page.locator("#refresh").click();
+    await page.locator("#feedback").waitFor();
+    assert.match(
+      await page.locator("#feedback").innerText(),
+      /OKC → DGO .*2026-12-05 .*2026-12-15 .*3 adults .*\$2,219\.04 airfare/,
+    );
+  } finally {
+    await browser.close();
+  }
+});

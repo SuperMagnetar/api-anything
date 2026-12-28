@@ -15,7 +15,7 @@ import {
   wholeAmount,
 } from "./model.js";
 
-import { CalendarWatchStore } from "./watch/storage.js";
+import { CalendarWatchStore, type WatchJob } from "./watch/storage.js";
 
 const schema = `
   CREATE TABLE IF NOT EXISTS flight_searches (
@@ -173,6 +173,7 @@ export class FlightStore {
     request: FlightSearchRequest,
     response: FlightSearchResponse,
     timing: { checkedAtMs: number; elapsedMs: number; defaultCooldownMs?: number },
+    verification?: { job: WatchJob & { kind: "verification" }; alertMinor?: number },
   ): FlightObservation {
     const key = JSON.stringify(flightRequestSchema.parse(request));
     const id = providerIdSchema.parse(provider);
@@ -208,6 +209,17 @@ export class FlightStore {
       if (captured.status === "rate-limited") {
         const wait = captured.retryAfterMs ?? wholeAmount.parse(timing.defaultCooldownMs ?? DEFAULT_FLIGHT_COOLDOWN_MS);
         recordProviderCooldown(db, id, checkedAtMs, wait);
+      }
+      if (verification) {
+        const { job, alertMinor } = verification;
+        if (JSON.stringify(flightRequestSchema.parse(job.request)) !== key) throw Error("Verification request changed");
+        this.watches.finish(job, captured.status, {
+          failed: captured.status !== "success" && captured.status !== "empty",
+          alert:
+            alertMinor === undefined
+              ? undefined
+              : { groupFareMinor: alertMinor, atMs: checkedAtMs, flightRunId: runId },
+        });
       }
       db.exec("COMMIT");
       return { id: runId, checkedAtMs, elapsedMs, response: captured };

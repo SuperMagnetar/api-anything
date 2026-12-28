@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { calendarWatchSchema } from "../src/flights/index.js";
 
+export const matrixAttemptLimit = 6;
 const minor = z.number().int().min(0).max(1_000_000_000);
 export const airportSchema = calendarWatchSchema.shape.discoveryAirport;
 export const watchIdSchema = calendarWatchSchema.shape.id;

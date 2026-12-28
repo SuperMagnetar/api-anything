@@ -86,6 +86,14 @@ export class CalendarWatchStore {
           DROP TABLE calendar_watch_jobs_previous;
         `);
       }
+      if (
+        !db.prepare("SELECT 1 FROM pragma_table_info('calendar_watch_jobs') WHERE name='verification_provider'").get()
+      )
+        db.exec("ALTER TABLE calendar_watch_jobs ADD COLUMN verification_provider TEXT");
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('calendar_watch_alerts') WHERE name='flight_run_id'").get())
+        db.exec("ALTER TABLE calendar_watch_alerts ADD COLUMN flight_run_id INTEGER REFERENCES flight_runs(id)");
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('calendar_watch_alerts') WHERE name='job_id'").get())
+        db.exec("ALTER TABLE calendar_watch_alerts ADD COLUMN job_id INTEGER REFERENCES calendar_watch_jobs(id)");
       db.exec("CREATE INDEX IF NOT EXISTS calendar_watch_jobs_ready ON calendar_watch_jobs(status, id)");
       db.exec(`
         CREATE TABLE IF NOT EXISTS calendar_watch_passive (
@@ -97,6 +105,8 @@ export class CalendarWatchStore {
   }
 
   #transaction<T>(work: () => T): T {
+    // Finishing an exact-date job may share the flight observation's transaction.
+    if (this.db.isTransaction) return work();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = work();
@@ -380,11 +390,64 @@ export class CalendarWatchStore {
     });
   }
 
+  /** Called with the provider lock held. Only unfinished work belonging to this provider can resume. */
+  pendingComparisons<T extends FlightSearchRequest>(
+    watch: CalendarWatch,
+    sweep: string,
+    provider: string,
+    requests: T[],
+  ) {
+    const rows = this.db
+      .prepare(`
+      SELECT request,status,verification_provider AS provider FROM calendar_watch_jobs
+      WHERE watch_id=? AND sweep=? AND source='live' AND kind='verification'
+    `)
+      .all(watch.id, sweep) as { request: string; status: string; provider: string | null }[];
+    const existing = new Map(rows.map((row) => [row.request, row]));
+    let remaining = watch.maxComparisons - rows.length;
+    return requests.slice(0, watch.maxComparisons).filter((request) => {
+      const previous = existing.get(JSON.stringify(flightRequestSchema.parse(request)));
+      if (!previous) {
+        if (remaining <= 0) return false;
+        remaining--;
+        return true;
+      }
+      return previous.provider === provider && (previous.status === "running" || previous.status === "queued");
+    });
+  }
+
+  startLiveComparison(
+    watch: CalendarWatch,
+    sweep: string,
+    request: FlightSearchRequest,
+    today: string,
+    provider: string,
+  ) {
+    return this.#transaction(() => {
+      if (request.departureDate < today) return;
+      const key = JSON.stringify(flightRequestSchema.parse(request));
+      const owner = providerIdSchema.parse(provider);
+      const created = this.#queueComparisons(watch, z.iso.date().parse(sweep), [request], "live");
+      const row = this.db
+        .prepare(`
+        UPDATE calendar_watch_jobs SET verification_provider=?,status='running'
+        WHERE watch_id=? AND sweep=? AND kind='verification' AND source='live' AND request=?
+          AND (verification_provider=? OR ?=1) AND status IN ('queued','running')
+          AND watch_id IN (SELECT id FROM calendar_watches WHERE json_extract(settings,'$.enabled')=1)
+        RETURNING *
+      `)
+        .get(owner, watch.id, sweep, key, owner, created) as unknown as JobRow | undefined;
+      if (!row) throw Error("Watch comparison no longer eligible");
+      const claimed = job(row);
+      if (claimed.kind === "verification") return claimed;
+    });
+  }
+
   claimLiveVerification(id: number, today: string): (WatchJob & { kind: "verification" }) | undefined {
     const row = this.db
       .prepare(`
       UPDATE calendar_watch_jobs SET status='running'
-      WHERE id=? AND source='live' AND kind='verification' AND status='queued'
+      WHERE id=? AND source='live' AND kind='verification' AND status='queued' AND verification_provider IS NULL
         AND json_extract(request,'$.departureDate')>=?
         AND watch_id IN (SELECT id FROM calendar_watches WHERE COALESCE(json_extract(settings,'$.enabled'),1)=1)
       RETURNING *
@@ -401,7 +464,7 @@ export class CalendarWatchStore {
       UPDATE calendar_watch_jobs SET status = 'running'
       WHERE id = (SELECT calendar_watch_jobs.id FROM calendar_watch_jobs
         JOIN calendar_watches ON calendar_watches.id = watch_id
-        WHERE status = 'queued' AND source = ? AND (? IS NULL OR watch_id = ?)
+        WHERE status = 'queued' AND verification_provider IS NULL AND source = ? AND (? IS NULL OR watch_id = ?)
           AND NOT EXISTS (SELECT 1 FROM calendar_watch_passive WHERE job_id = calendar_watch_jobs.id)
           AND COALESCE(json_extract(settings, '$.enabled'), 1) = 1
         ORDER BY CASE json_extract(settings, '$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END,
@@ -418,7 +481,7 @@ export class CalendarWatchStore {
     return Number(
       this.db
         .prepare(
-          "UPDATE calendar_watch_jobs SET status = 'queued' WHERE status = 'running' AND source = ? AND (? IS NULL OR watch_id = ?)",
+          "UPDATE calendar_watch_jobs SET status = 'queued' WHERE status = 'running' AND verification_provider IS NULL AND source = ? AND (? IS NULL OR watch_id = ?)",
         )
         .run(calendarSourceSchema.parse(source), target, target).changes,
     );
@@ -466,7 +529,7 @@ export class CalendarWatchStore {
     }: {
       failed?: boolean;
       comparisons?: FlightSearchRequest[];
-      alert?: { groupFareMinor: number; atMs: number };
+      alert?: { groupFareMinor: number; atMs: number; flightRunId?: number };
     } = {},
   ): void {
     this.#transaction(() => {
@@ -482,7 +545,7 @@ export class CalendarWatchStore {
       if (current.kind === "verification" && !failed && outcome === "success" && alert) {
         this.db
           .prepare(`
-          INSERT INTO calendar_watch_alerts(watch_id, request, group_fare_minor, at_ms) VALUES (?, ?, ?, ?)
+          INSERT INTO calendar_watch_alerts(watch_id, request, group_fare_minor, at_ms, flight_run_id, job_id) VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(watch_id, request, group_fare_minor) DO NOTHING
         `)
           .run(
@@ -490,6 +553,8 @@ export class CalendarWatchStore {
             JSON.stringify(current.request),
             wholeAmount.parse(alert.groupFareMinor),
             wholeAmount.parse(alert.atMs),
+            current.source === "live" ? (alert.flightRunId ?? null) : null,
+            current.source === "live" ? current.id : null,
           );
       }
     });
@@ -520,12 +585,14 @@ export class CalendarWatchStore {
   alerts(watchId: string) {
     const rows = this.db
       .prepare(`
-      SELECT id, request, group_fare_minor AS groupFareMinor, at_ms AS atMs
+      SELECT id, request, group_fare_minor AS groupFareMinor, at_ms AS atMs,
+        (SELECT provider FROM flight_runs WHERE id=flight_run_id) AS provider
       FROM calendar_watch_alerts WHERE watch_id = ? ORDER BY id
     `)
       .all(providerIdSchema.parse(watchId)) as unknown as {
       id: number;
       request: string;
+      provider: string | null;
       groupFareMinor: number;
       atMs: number;
     }[];

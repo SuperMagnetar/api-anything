@@ -69,6 +69,8 @@ async function api(path, data) {
 }
 
 async function load(announce = false) {
+  const initialized = !!state;
+  const previousSummaryId = Math.max(0, ...(state?.matrixSummaries ?? []).map((row) => row.id));
   const previousAlertId = Math.max(0, ...(state?.alerts ?? []).map((alert) => alert.id));
   const requestId = ++refreshId;
   const params = new URLSearchParams();
@@ -85,10 +87,15 @@ async function load(announce = false) {
     state = next;
     watchId = state.watch?.id;
     render();
-    if (announce && state.notifications.channel !== "off") {
-      const newAlerts = state.alerts.filter((alert) => alert.id > previousAlertId);
+    if (initialized && state.notifications.channel !== "off") {
+      const newAlerts = announce
+        ? state.alerts.filter((alert) => alert.provider !== "ita-matrix" && alert.id > previousAlertId)
+        : [];
       deliverDesktop(newAlerts);
-      if (newAlerts.length) notify(`${newAlerts.length} new fare alerts.`);
+      const messages = state.matrixSummaries.filter((row) => row.id > previousSummaryId).map(matrixMessage);
+      for (const body of messages) desktop("Fare Atlas · Matrix", body);
+      if (newAlerts.length) messages.push(`${newAlerts.length} new fare alerts.`);
+      if (messages.length) notify(messages.join(" · "));
     }
   } catch (error) {
     if (!state) content.textContent = error.message;
@@ -171,7 +178,7 @@ function deals() {
           ${name(row)} · ${route(row.origin, row.destination)}</button>
         <small>${dateLabel(row.departureDate)} to ${dateLabel(row.returnDate)} · ${row.nights} nights · ${count(row.matches)} qualifying trips</small>
       </div><div class="num"><strong>${money(row.fare, row.currency)}</strong>
-        <small>Group airfare · ${row.adults} ${row.adults === 1 ? "adult" : "adults"}</small>
+        <small>${row.perPersonMinor == null ? "Group airfare" : `Estimated group · ${money(row.perPersonMinor, row.currency, false)} per adult`} · ${row.adults} ${row.adults === 1 ? "adult" : "adults"}</small>
         <small>${labels(row, "indicative")}</small>
       </div></li>`,
           )
@@ -188,7 +195,7 @@ function comparisons() {
     .map((row) => {
       const ranked = Boolean(row.costs && !row.price?.stale);
       const position = ranked ? ++rank : "—";
-      const air = money(row.price?.groupFareMinor, currency);
+      const air = money(row.price?.groupFareMinor, currency, false);
       return `<tr><td>${position}</td><td><strong>${route(row.origin, row.destination)}</strong><small>${escape(row.provider)}</small></td>
       <td>${row.price ? labels({ ...row, stale: row.price.stale }, "verified") : tag(row.status)}</td>
       <td class="num">${air}</td><td class="num">${money(row.costs?.drivingMinor, currency, false)}</td>
@@ -203,7 +210,7 @@ function comparisons() {
       ? `<div class="scroll"><table><thead><tr><th>Rank</th><th>Route</th><th>Price status</th>
       <th class="num">Airfare</th><th class="num">Fuel</th><th class="num">Parking</th><th class="num">Total</th></tr></thead>
       <tbody>${markup}</tbody></table></div>`
-      : empty("No exact-date observations for these secondary airports."),
+      : empty("No exact-date observations for the selected trip."),
   );
 }
 
@@ -309,14 +316,14 @@ function queue(compact = false) {
   const dateRange = (first, last) => (first === last ? dateLabel(first) : `${dateLabel(first)}–${dateLabel(last)}`);
   return panel(
     "Search queue",
-    `${state.pending} pending · calendar discovery and exact-date verification`,
+    `${state.pending} pending · calendar discovery and exact-date verification${state.matrixAttempts == null ? "" : ` · Manual Matrix · ${count(state.matrixAttempts)} / ${count(state.matrixLimit)} attempts in 24 hours`}`,
     state.jobs.length
       ? `<div class="scroll"><table><thead><tr><th>Route</th><th>Dates</th><th>Trip</th><th>Priority</th><th>Execution</th></tr></thead>
       <tbody>${state.jobs
         .slice(0, compact ? 4 : 40)
         .map(
           (job) => `<tr>
-      <td><strong>${route(job.origin, job.destination)}</strong><small>#${job.id} · ${escape(job.kind)} · Sweep ${dateLabel(job.sweep)} · ${escape(job.source)}</small></td>
+      <td><strong>${route(job.origin, job.destination)}</strong><small>#${job.id} · ${escape(job.kind)} · Sweep ${dateLabel(job.sweep)} · ${escape(job.source)}${job.provider ? ` · ${escape(job.provider)}` : ""}</small></td>
       <td>Out ${dateRange(job.departureFrom, job.departureThrough)}<small>Back ${dateRange(job.returnFrom, job.returnThrough)}</small></td>
       <td>${job.minNights === job.maxNights ? job.minNights : `${job.minNights}–${job.maxNights}`} nights
         <small>${job.adults} ${job.adults === 1 ? "adult" : "adults"} · ${escape(job.cabin)}</small></td>
@@ -361,7 +368,7 @@ function overview() {
   return (
     heading("Flight overview", headingText, `${watchPicker()}<button class="primary" data-new>Add watch</button>`) +
     `<div class="metrics">
-      ${metric("Best qualifying fare", best ? money(best.fare, watch.currency) : "—", best ? ["Indicative", sourceLabel(best)].filter(Boolean).join(" · ") : "No qualifying price")}
+      ${metric("Best qualifying fare", best ? money(best.fare, watch.currency) : "—", best ? [best.perPersonMinor == null ? "Indicative" : `Estimated group · ${money(best.perPersonMinor, watch.currency, false)} per adult`, sourceLabel(best)].filter(Boolean).join(" · ") : "No qualifying price")}
       ${metric("Matching deals", count(state.globalDeals.reduce((total, row) => total + row.matches, 0)), "Across enabled destinations")}
       ${metric("Pending jobs", count(state.pending), "Discovery and verification")}
       ${metric("Providers observed", count(state.providers.length), `${state.providers.filter(cooldown).length} in cooldown`)}
@@ -408,9 +415,9 @@ function alerts() {
       <tbody>${state.alerts
         .map(
           (row) => `<tr><td><strong>${route(row.request.origin, row.request.destination)}</strong>
-      <small>${dateLabel(row.atMs)} · ${escape(row.watchId)}</small></td>
+      <small>${dateLabel(row.atMs)} · ${escape(row.watchId)}${row.provider ? ` · ${escape(row.provider)}` : ""}</small></td>
       <td>${dateLabel(row.request.departureDate)} to ${dateLabel(row.request.returnDate)}</td><td>${labels(row, "verified")}</td>
-      <td class="num">${money(row.groupFareMinor, row.request.currency)}</td></tr>`,
+      <td class="num">${money(row.groupFareMinor, row.request.currency, false)}</td></tr>`,
         )
         .join("")}</tbody></table></div>`
         : empty("No alerts recorded."),
@@ -583,13 +590,26 @@ function openManualCalendar() {
   dialog.showModal();
 }
 
+function matrixMessage({ request: r, count, fare, total }) {
+  const amount = money(fare, r.currency, false);
+  const price =
+    total == null
+      ? `${amount} airfare`
+      : `${money(total, r.currency, false)} incl. driving and parking (${amount} airfare)`;
+  return `${r.origin} → ${r.destination} · ${r.departureDate} – ${r.returnDate} · ${r.adults} adult${r.adults === 1 ? "" : "s"} · ${price} · best of ${count} qualifying fare${count === 1 ? "" : "s"}`;
+}
+
+function desktop(title, body) {
+  if (state.notifications.channel === "desktop" && "Notification" in window && Notification.permission === "granted")
+    new Notification(title, { body });
+}
+
 function deliverDesktop(alerts) {
-  if (state.notifications.channel !== "desktop" || !("Notification" in window) || Notification.permission !== "granted")
-    return;
   for (const alert of alerts) {
-    new Notification(alert.synthetic ? "Fare Atlas demo alert" : "Fare Atlas alert", {
-      body: `${alert.request.origin} to ${alert.request.destination} · ${money(alert.groupFareMinor, alert.request.currency)}`,
-    });
+    desktop(
+      alert.synthetic ? "Fare Atlas demo alert" : "Fare Atlas alert",
+      `${alert.request.origin} to ${alert.request.destination} · ${money(alert.groupFareMinor, alert.request.currency, false)}`,
+    );
   }
 }
 

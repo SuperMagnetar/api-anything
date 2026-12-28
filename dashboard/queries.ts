@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { matrixId } from "../src/flights/calendar/matrix.js";
 import {
   type CalendarSource,
   type CalendarWatch,
@@ -44,6 +45,11 @@ const attempts = `
     FROM flight_runs JOIN flight_searches ON search_id = flight_searches.id
 `;
 
+export function matrixAttempts(db: DatabaseSync, now: number) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matrix_attempts'").get()) return null;
+  return Number(db.prepare("SELECT COUNT(*) AS n FROM matrix_attempts WHERE started_ms>?").get(now - 86_400_000)?.n);
+}
+
 export function activity(db: DatabaseSync, store: FlightStore, demo: boolean) {
   const visible = demo
     ? attempts
@@ -70,7 +76,7 @@ export function activity(db: DatabaseSync, store: FlightStore, demo: boolean) {
   const jobs = db
     .prepare(`
     WITH jobs AS (
-      SELECT calendar_watch_jobs.id, watch_id AS watchId, sweep, kind, source,
+      SELECT calendar_watch_jobs.id, watch_id AS watchId, sweep, kind, source, verification_provider AS provider,
         CASE WHEN status = 'queued' AND json_extract(settings, '$.enabled') = 0 THEN 'paused' ELSE status END AS status,
         outcome, COALESCE(json_extract(settings, '$.priority'), 'normal') AS priority,
         json_extract(request, '$.origin') AS origin, json_extract(request, '$.destination') AS destination,
@@ -140,7 +146,14 @@ function calendar(
         ORDER BY COALESCE(r.observed_at_ms, r.checked_at_ms) DESC, r.id DESC LIMIT 1) AS prior,
       EXISTS(SELECT 1 FROM calendar_runs r WHERE r.provider = prices.provider AND r.source = prices.source AND r.market = ?
         AND r.rounded_ui = prices.roundedUi
-        AND r.request_json = prices.request_json AND (r.checked_at_ms, r.id) > (prices.fetchedAtMs, prices.id)) AS superseded
+        AND (r.checked_at_ms, r.id) > (prices.fetchedAtMs, prices.id)
+        AND (r.request_json = prices.request_json OR (
+          r.provider = ? AND r.status IN ('complete','partial','empty')
+          AND json_extract(r.request_json, '$.mode') = 'fixed-duration'
+          AND json_extract(r.request_json, '$.nights') = julianday(prices.returnDate) - julianday(prices.departureDate)
+          AND prices.departureDate BETWEEN json_extract(r.request_json, '$.departure.from')
+            AND json_extract(r.request_json, '$.departure.through')
+        ))) AS superseded
     FROM prices WHERE rank = 1 ORDER BY departureDate, returnDate, provider
   `)
     .all(
@@ -155,9 +168,11 @@ function calendar(
       watch.departureDate ?? null,
       market,
       market,
+      matrixId,
     ) as unknown as PriceRow[];
   return rows.map(({ superseded, ...row }) => ({
     ...row,
+    ...(row.provider === matrixId ? { perPersonMinor: row.fare / watch.adults, estimatedGroupMinor: row.fare } : {}),
     nights: duration(row.departureDate, row.returnDate),
     synthetic: row.source === "synthetic",
     stale: Boolean(superseded) || now - row.checkedAtMs >= staleAfterMs,
@@ -189,7 +204,11 @@ function flightMarkets(db: DatabaseSync, watch: CalendarWatch, dates: { departur
       watch.cabin,
     ) as unknown as FlightMarket[];
   const routes = new Set(watchComparisonRoutes(watch).map(({ origin, destination }) => `${origin}/${destination}`));
-  return candidates.filter(({ origin, destination }) => routes.has(`${origin}/${destination}`));
+  return candidates.filter(
+    ({ provider, origin, destination }) =>
+      routes.has(`${origin}/${destination}`) ||
+      (provider === matrixId && origin === watch.discoveryAirport && destination === watch.destination),
+  );
 }
 
 function qualifyingDeals(watch: CalendarWatch, cells: ReturnType<typeof calendar>) {
@@ -212,6 +231,14 @@ function qualifyingDeals(watch: CalendarWatch, cells: ReturnType<typeof calendar
 const genuinePrice = (row: Pick<PriceRow, "source">) => row.source === "live" || row.source === "captured";
 const pricePair = (row: Pick<PriceRow, "departureDate" | "returnDate">) => `${row.departureDate}/${row.returnDate}`;
 
+export function matrixDeals(db: DatabaseSync, watch: CalendarWatch, start: string, now: number) {
+  const cells = calendar(db, watch, start, now, offset(start, watch.bookingHorizonDays - 1));
+  return qualifyingDeals(
+    watch,
+    cells.filter((row) => row.provider === matrixId && row.source === "live"),
+  );
+}
+
 export function globalDeals(
   db: DatabaseSync,
   watches: (CalendarWatch & { archived: boolean })[],
@@ -223,8 +250,8 @@ export function globalDeals(
     .filter((watch) => watch.enabled && !watch.archived)
     .flatMap((watch) => {
       const through = offset(today, watch.bookingHorizonDays);
-      const deals = qualifyingDeals(watch, calendar(db, watch, today, now, through, false, demo)).filter(
-        (deal) => deal.returnDate <= through,
+      const deals = qualifyingDeals(watch, calendar(db, watch, today, now, through, false, demo)).filter((deal) =>
+        deal.provider === matrixId ? deal.departureDate < through : deal.returnDate <= through,
       );
       const best = deals[0];
       if (!best) return [];
@@ -324,7 +351,8 @@ export function watchPrices(
         checkedAtMs: row.checkedAtMs,
         fare: row.indicativeFareMinor,
         status: row.status,
-        kind: "indicative",
+        kind: provider === matrixId ? "estimated group" : "indicative",
+        ...(provider === matrixId ? { perPersonMinor: row.indicativeFareMinor / watch.adults } : {}),
         source: row.source,
         roundedUi: row.roundedUi,
         synthetic: row.source === "synthetic",
@@ -343,6 +371,7 @@ export function watchPrices(
               fare: response.options.reduce((min, option) => Math.min(min, option.groupFareMinor), Infinity),
               status: "success",
               kind: "verified",
+              ...(provider === matrixId ? { source: "live" as const } : {}),
               synthetic: isSynthetic(provider),
             },
           ]

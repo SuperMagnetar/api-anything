@@ -103,3 +103,76 @@ xvfb-run -a npm test
 The dashboard tests use a temporary database, the sanitized capture fixture and synthetic
 providers. Chromium tests exercise desktop and narrow layouts and block requests outside the
 local test server.
+
+## Manual ITA Matrix collection
+
+Matrix is disabled by default. It has no dashboard action or timer. After review and authorization,
+an operator can select the backend for one existing, enabled, unarchived watch. The following
+command **makes live requests**. Replace the database path and watch ID with local values.
+
+```sh
+FARE_ATLAS_MATRIX=1 npm run collect -- --backend matrix --db /private/path/flights.sqlite --watch WATCH_ID
+```
+
+Use Node 22.16+ with SQLite transaction state support, the project's local tsx dependency
+and the existing executable at `/home/api/flight-testing/flight-cli/.venv312/bin/flight`
+(revision f61e303, Python 3.12). The launcher uses the fixed venv Python with
+`-I -B` and `dashboard/matrix_once.py` to run the installed entry point with HTTP transport
+and version 1 Matrix envelopes. The adapter disables stamina retries, calendar brownout
+retries, 403 rebootstrap, impersonation and response caching. One child can issue a single
+matching Matrix search POST, even if that POST fails. Verify the private client hooks
+again before any flight-cli upgrade. See [deployment and rollback](MATRIX-DEPLOY.md). Add `--verify` only when exact itinerary requests
+are authorized. Calendar collection alone never launches itinerary lookups. The existing
+Google monitor and its scheduler run independently.
+
+- The watch's discovery airport and destination supply the route. The horizon counts **departure**
+  dates, starting on the UTC day printed at launch or an explicit `--start YYYY-MM-DD`.
+  A 300-day run includes the start through start + 299 days. The last 14-night return falls
+  on start + 313 days. Matrix overview deals use the departure cutoff. The provider may
+  impose an earlier booking limit. Explicit date rejections stop the window with
+  `unsupported-date` and any ISO dates the provider named. An unpriced pair alone is
+  insufficient evidence of a booking limit. No fixed Matrix cutoff is assumed.
+  Accepted watches use 1–300 days, a fixed duration
+  or range within 10–14 nights, economy and USD. Five 60-day windows spanning five durations
+  require a watch budget of at least 25 calendar searches and use five CLI invocations.
+- One Matrix worker holds the provider lock per database. The gap after each lookup is the
+  longest of 15 seconds, the watch interval and any explicitly saved monitoring gap.
+  A wait over two minutes stops the command. The Matrix budget is six attempts per command
+  and six per database in a rolling 24 hours, or fewer if the monitoring limit is lower. Each CLI invocation, including failed or interrupted
+  attempts, consumes a slot for 24 hours. Matrix and the Google scheduler keep separate
+  counters. The Search queue displays Matrix usage once collection has been initialized.
+- Each child has a 120-second timeout and a 2 MiB limit per output stream. Failure, cancellation,
+  a restriction, invalid data or a wholly unpriced window stops collection without automatic
+  retries. Both stderr and envelope notes are checked for restrictions. Ordinary missing-fare
+  warnings allow partial coverage. Diagnostics expose only a category and validated ISO dates.
+  A 15-minute provider hold protects interrupted attempts. Respect any longer service
+  restriction and resolve the cause before manually resuming with the same watch and start.
+- The additive `matrix_windows` table checkpoints the start, route, party, window, durations
+  and coverage counts. Identical completed windows, including partial ones, stay skipped for
+  that start. A new start rolls the search forward. The CLI cache may be 15 minutes old.
+  Recorded times indicate when the command returned.
+- Matrix supports 1–9 adults. Each positive duration minimum is an indicative fare per adult.
+  The group estimate in `calendar_prices.indicative_fare_minor` equals that amount in cents
+  times the requested adult count. The `matrix_calendar_prices` view exposes both amounts.
+  For example, $740 per adult gives an estimated $2,220 for three. A missing price adds no
+  price row. A valid overlapping window marks omitted older quotes stale while preserving
+  history. A wholly unpriced valid window records partial coverage without a checkpoint.
+- With `--verify`, fresh, complete live Matrix prices meeting discovery thresholds are
+  considered cheapest first. Each qualifying date pair is checked at the discovery airport
+  and then the watch’s secondary airports in order. All airports count toward the watch's
+  comparison cap per sweep. The default order is OKC, SWO, TUL, ICT and DFW. Exact requests
+  must match both legs, dates, cabin, currency and passenger count. Only explicit Matrix
+  `displayTotal` values enter `flight_options.group_fare_minor` and can trigger verified
+  alerts. The $2,219.04 verified example retains its cents. Fuel and parking apply once to
+  each group. Only fresh comparisons with configured costs receive a rank.
+- Resume with the same watch, `--start` and `--verify` after the hold expires. Completed
+  comparisons and recorded failures stay skipped. Interrupted comparisons are eligible
+  only while their discovery quote is still fresh and qualifying. The exact fare, job
+  outcome and any alert commit together. Matrix scheduling remains disabled.
+- Individual qualifying airport alerts remain in history. After all planned jobs for a
+  date pair complete, a dashboard refresh can deliver one Matrix summary per watch,
+  sweep and trip. It compares newly alerted verified fares, using combined totals when
+  every qualifying origin has configured costs. Otherwise it compares airfare alone.
+  Stale and superseded prices are excluded. Failure or interruption leaves the pair
+  unpublished. A subsequent successful resume can finish an interrupted pair.
+  Delivery is local to an open dashboard tab. Initial page load never replays old alerts.

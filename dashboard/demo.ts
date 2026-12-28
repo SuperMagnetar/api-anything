@@ -12,7 +12,7 @@ import { day, duration, offset } from "./model.js";
 
 export const demoCosts = [
   { airport: "OKC", roundTripMiles: 125, milesPerGallon: 28, fuelPricePerGallonMinor: 310, parkingPerDayMinor: 800 },
-  { airport: "SWO", roundTripMiles: 12, milesPerGallon: 28, fuelPricePerGallonMinor: 310, parkingPerDayMinor: 500 },
+  { airport: "SWO", roundTripMiles: 12, milesPerGallon: 28, fuelPricePerGallonMinor: 310, parkingPerDayMinor: 0 },
   { airport: "TUL", roundTripMiles: 146, milesPerGallon: 28, fuelPricePerGallonMinor: 310, parkingPerDayMinor: 900 },
   { airport: "ICT", roundTripMiles: 270, milesPerGallon: 28, fuelPricePerGallonMinor: 310, parkingPerDayMinor: 1100 },
   { airport: "DFW", roundTripMiles: 430, milesPerGallon: 28, fuelPricePerGallonMinor: 310, parkingPerDayMinor: 1200 },

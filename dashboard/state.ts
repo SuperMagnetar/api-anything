@@ -12,8 +12,16 @@ import { destinationSchedule, refreshWorkload, supported } from "../src/flights/
 import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
 import { destinationPresets, destinationWatch, importCodes } from "./destinations.js";
-import { type AirportCost, airportCostSchema, day, type Notifications, notificationsSchema } from "./model.js";
-import { activity, globalDeals, watchPrices } from "./queries.js";
+import { matrixSummaries } from "./matrix-summary.js";
+import {
+  type AirportCost,
+  airportCostSchema,
+  day,
+  matrixAttemptLimit,
+  type Notifications,
+  notificationsSchema,
+} from "./model.js";
+import { activity, globalDeals, matrixAttempts, watchPrices } from "./queries.js";
 
 export class DashboardState {
   readonly store: FlightStore;
@@ -219,6 +227,9 @@ export class DashboardState {
     return {
       demo: this.demo,
       scheduler,
+      matrixSummaries: this.demo ? [] : matrixSummaries(this.#db, costs, now),
+      matrixLimit: Math.min(matrixAttemptLimit, scheduler.limits.dailyAttempts),
+      matrixAttempts: this.demo ? null : matrixAttempts(this.#db, now),
       now,
       today,
       from: from ?? watch?.departureDate ?? today,
@@ -228,13 +239,17 @@ export class DashboardState {
       notifications: this.notifications(),
       workload: watch && !watch.archived && watch.enabled ? watchWorkload(watch, today) : null,
       nextSweepDate,
-      alerts: (this.demo ? watches : [])
+      alerts: watches
         .flatMap((row) =>
-          this.store.watches.alerts(row.id).map((alert) => ({
-            ...alert,
-            watchId: row.id,
-            synthetic: true,
-          })),
+          this.store.watches
+            .alerts(row.id)
+            .filter((alert) => (this.demo ? !alert.provider : !!alert.provider))
+            .map((alert) => ({
+              ...alert,
+              watchId: row.id,
+              synthetic: this.demo,
+              source: this.demo ? "synthetic" : "live",
+            })),
         )
         .sort((a, b) => b.atMs - a.atMs)
         .slice(0, 50),

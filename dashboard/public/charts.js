@@ -89,7 +89,9 @@ export function heatmap(state, navigation = false) {
             dateLabel(date),
             `${nights} nights`,
             fare,
-            "indicative",
+            cell.perPersonMinor == null
+              ? "indicative"
+              : `estimated group · ${money(cell.perPersonMinor, watch.currency, false)} per adult`,
             cell.status,
             sourceLabel(cell) ?? cell.provider,
             cell.stale ? "stale" : "",
@@ -98,7 +100,7 @@ export function heatmap(state, navigation = false) {
             .join(" · ");
           return `<td><button class="cell" style="--level:${heat[tier]};color:#f2f7f4" title="${escape(title)}"
         aria-label="${escape(title)}" aria-pressed="${selected}" data-pair="${date}/${escape(cell.returnDate)}"
-        data-partial="${cell.status === "partial"}" data-stale="${cell.stale}" data-source="${escape(cell.source)}">${escape(fare)}<small class="cell-source" aria-hidden="true">${cell.roundedUi ? "UI" : cell.source === "live" ? "LIVE" : cell.source === "captured" ? "CAP" : cell.synthetic ? "SIM" : "?"}</small></button></td>`;
+        data-partial="${cell.status === "partial"}" data-stale="${cell.stale}" data-source="${escape(cell.source)}">${cell.perPersonMinor == null ? "" : "≈"}${escape(fare)}<small class="cell-source" aria-hidden="true">${cell.roundedUi ? "UI" : cell.source === "live" ? "LIVE" : cell.source === "captured" ? "CAP" : cell.synthetic ? "SIM" : "?"}</small></button></td>`;
         })
         .join("")}</tr>`;
     })
@@ -112,7 +114,7 @@ export function heatmap(state, navigation = false) {
   const table = `<div class="scroll heat-scroll" tabindex="0" aria-label="Fare calendar by trip length"><table class="heat"><thead><tr><th scope="col">Nights</th>${header}</tr></thead><tbody>${data}</tbody></table></div>`;
   return panel(
     "Fare calendar",
-    `Indicative ${escape(watch.currency)} group airfare · ${dateLabel(from)} to ${dateLabel(cols.at(-1))}`,
+    `${rows.some((row) => row.perPersonMinor != null) ? "Estimated" : "Indicative"} ${escape(watch.currency)} group airfare · ${dateLabel(from)} to ${dateLabel(cols.at(-1))}`,
     (rows.length ? table : "") + key,
     controls,
   );
@@ -143,7 +145,7 @@ export function priceHistory(state) {
     .reverse()
     .map(
       (p) => `<tr><td>${dateLabel(p.checkedAtMs)}</td>
-    <td>${escape(p.origin)} ${labels(p, p.kind)}</td><td class="num">${money(p.fare, symbol)}</td></tr>`,
+    <td>${escape(p.origin)} ${labels(p, p.kind)}</td><td class="num">${money(p.fare, symbol, false)}${p.perPersonMinor == null ? "" : `<small>${money(p.perPersonMinor, symbol, false)} per adult</small>`}</td></tr>`,
     )
     .join("");
   return panel(

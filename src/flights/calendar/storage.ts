@@ -109,7 +109,9 @@ export class CalendarHistory {
     const provenance = calendarSource(id, source);
     const observedAtMs = "observedAtMs" in response ? response.observedAtMs : undefined;
     const db = this.db;
-    db.exec("BEGIN IMMEDIATE");
+    // A multi-duration window commits all runs together with its resume checkpoint.
+    const nested = db.isTransaction;
+    db.exec(nested ? "SAVEPOINT calendar_record" : "BEGIN IMMEDIATE");
     try {
       if ((roundedUi || provenance === "captured") && observedAtMs !== undefined) {
         const existing = this.#latest(id, request, provenance, roundedUi);
@@ -131,7 +133,7 @@ export class CalendarHistory {
                 )))
         ) {
           if (roundedUi) {
-            db.exec("COMMIT");
+            db.exec(nested ? "RELEASE calendar_record" : "COMMIT");
             return existing;
           }
           db.prepare("UPDATE calendar_runs SET checked_at_ms = ?, elapsed_ms = ? WHERE id = ?").run(
@@ -139,7 +141,7 @@ export class CalendarHistory {
             elapsedMs,
             existing.id,
           );
-          db.exec("COMMIT");
+          db.exec(nested ? "RELEASE calendar_record" : "COMMIT");
           return { ...existing, checkedAtMs, elapsedMs };
         }
       }
@@ -171,10 +173,10 @@ export class CalendarHistory {
         recordProviderCooldown(db, id, checkedAtMs, response.retryAfterMs ?? wholeAmount.parse(defaultCooldownMs));
       if (response.status === "unavailable" && response.reason === "access-required")
         recordProviderCooldown(db, id, checkedAtMs, ACCESS_COOLDOWN_MS);
-      db.exec("COMMIT");
+      db.exec(nested ? "RELEASE calendar_record" : "COMMIT");
       return { id: runId, checkedAtMs, elapsedMs, response };
     } catch (error) {
-      db.exec("ROLLBACK");
+      db.exec(nested ? "ROLLBACK TO calendar_record; RELEASE calendar_record" : "ROLLBACK");
       throw error;
     }
   }
