@@ -312,11 +312,49 @@ function schedulerPanel() {
   );
 }
 
+function matrixPanel() {
+  const m = state.matrixMonitor;
+  if (state.demo) return "";
+  if (!m)
+    return panel(
+      "Matrix monitoring",
+      "Not prepared · Automatic collection disabled",
+      empty("No Matrix watches enrolled."),
+    );
+  const time = (ms) => (ms == null ? "—" : escape(new Date(ms).toLocaleString()));
+  const candidate = m.next;
+  return panel(
+    "Matrix monitoring",
+    `${escape(m.status)} · ${count(m.remaining)} of ${count(m.limit)} attempts remaining in 24 hours · Shared with manual searches`,
+    `<ul class="list">
+      <li><span>Next candidate</span><strong>${candidate ? `${escape(candidate.destination)} · batch ${count(candidate.batch)} of ${count(candidate.batches)}` : "—"}</strong></li>
+      <li><span>Next eligibility check</span><strong>${time(m.earliestMs)}</strong></li>
+      ${m.budgetAt > state.now ? `<li><span>Next budget slot</span><strong>${time(m.budgetAt)}</strong></li>` : ""}
+      ${m.cooldownAt > state.now ? `<li><span>Cooldown ends</span><strong>${time(m.cooldownAt)}</strong></li>` : ""}
+      <li><span>Estimated completion · discovery only</span><strong>${time(m.calendarEtaMs)}</strong></li>
+      <li><span>Estimated completion · full comparison budget</span><strong>${time(m.verificationEtaMs)}</strong></li>
+    </ul>
+    <p>Estimates assume ${m.mode === "running" ? "continuous operation" : "a start now"}, 30 seconds per request and no additional manual activity. Each destination counts once through its next cycle completion.</p>
+    ${
+      m.destinations.length
+        ? `<div class="scroll"><table><thead><tr><th>Destination</th><th>Batches</th><th>Last priced refresh</th><th>Discovery ETA</th><th>With comparisons</th></tr></thead>
+      <tbody>${m.destinations
+        .map(
+          (r) => `<tr><td><strong>${escape(r.destination)}</strong><small>${tag(r.status)}</small></td>
+      <td>${count(r.completed)} / ${count(r.batches)}</td><td>${r.lastRefreshMs == null ? "Never" : time(r.lastRefreshMs)}${r.expected ? `<small>${count(r.priced)} / ${count(r.expected)} priced</small>` : ""}</td>
+      <td>${time(r.calendarEtaMs)}</td><td>${time(r.verificationEtaMs)}</td></tr>`,
+        )
+        .join("")}</tbody></table></div>`
+        : empty("No eligible watches.")
+    }`,
+  );
+}
+
 function queue(compact = false) {
   const dateRange = (first, last) => (first === last ? dateLabel(first) : `${dateLabel(first)}–${dateLabel(last)}`);
   return panel(
     "Search queue",
-    `${state.pending} pending · calendar discovery and exact-date verification${state.matrixAttempts == null ? "" : ` · Manual Matrix · ${count(state.matrixAttempts)} / ${count(state.matrixLimit)} attempts in 24 hours`}`,
+    `${state.pending} pending · calendar discovery and exact-date verification${state.matrixAttempts == null ? "" : ` · ${state.matrixMonitor ? "Matrix" : "Manual Matrix"} · ${count(state.matrixAttempts)} / ${count(state.matrixLimit)} attempts in 24 hours`}`,
     state.jobs.length
       ? `<div class="scroll"><table><thead><tr><th>Route</th><th>Dates</th><th>Trip</th><th>Priority</th><th>Execution</th></tr></thead>
       <tbody>${state.jobs
@@ -531,6 +569,7 @@ function render() {
       `<div class="stack">${heatmap(state, true)}<div class="grid"><div>${comparisons()}</div><div>${priceHistory(state)}</div></div></div>`,
     queue: () =>
       heading("Search queue", "Inspect pending work and provider cooldowns.", watchPicker()) +
+      matrixPanel() +
       `<div class="grid"><div>${queue()}</div><div class="stack">${schedulerPanel()}${workload()}${health()}</div></div>`,
   };
   content.innerHTML = views[page]();

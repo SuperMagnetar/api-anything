@@ -98,3 +98,21 @@ database remain at that path. Do not drop columns or reuse a stale WAL. Verify
 `PRAGMA integrity_check` returns ok and `PRAGMA foreign_key_check` returns no rows.
 Check original watch and cost settings, alerts and history before reopening the
 previous service. Keep Matrix disabled.
+
+## Offline scheduler release checks
+
+The scheduler adds matrix_budget, matrix_monitor_control, matrix_monitor_watches,
+matrix_monitor_progress and matrix_monitor_pairs. Rehearse the explicit enrollment
+command in [the dashboard guide](README.md#matrix-monitoring-preparation) on
+the migrated copy. Rerun it to verify idempotence. Confirm the preview shows
+stopped mode, no execution time, all 17 destinations, unchanged attempts and
+the authorized effective cap. Check the destination coverage and both ETA
+columns in Search queue. Validate the proposed units offline with
+`systemd-analyze verify deploy/fare-atlas-matrix.service deploy/fare-atlas-matrix.timer`.
+
+After deployment approval, use the same offline preparation on the live
+database during the stopped-writer maintenance window. Keep the separate
+Matrix service and timer uninstalled. Verify history and the attempt ledger
+before reopening the dashboard. Activation requires separate approval.
+For rollback, ensure the Matrix timer and worker are inactive before following
+the backup restoration procedure above.

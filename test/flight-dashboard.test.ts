@@ -609,3 +609,48 @@ test("Matrix dashboard labels group estimates, verified cents and live alerts se
     await browser.close();
   }
 });
+
+test("Matrix scheduler panel shows conditional ETAs, effective budget and partial refresh without enabling a worker", async (t) => {
+  const executablePath = browserChoice()?.bin;
+  if (!executablePath) return t.skip("Chromium is unavailable");
+  const { file, url, state } = await fixture(t, false);
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  const { initMatrixMonitor } = await import("../dashboard/matrix-monitor.js");
+  const { saveMatrixBudget } = await import("../dashboard/matrix-collect.js");
+  assert.equal(state.snapshot().matrixMonitor, null);
+  initMatrixMonitor(db);
+  saveMatrixBudget(db, 4);
+  db.exec("INSERT INTO matrix_monitor_watches VALUES('okc-muc','MUC'),('okc-kef','KEF')");
+  db.prepare("INSERT INTO matrix_attempts VALUES (?)").run(state.clock() - 1000);
+  db.prepare("INSERT INTO matrix_windows VALUES(?,?,?,?)").run(
+    JSON.stringify({ origin: "OKC", destination: "MUC", currency: "USD", cabin: "economy", adults: 1 }),
+    state.clock() - 3600000,
+    294,
+    300,
+  );
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.route("**/*", (route) =>
+      route.request().url().startsWith(`${url}/`) && route.request().method() === "GET"
+        ? route.continue()
+        : route.abort(),
+    );
+    await page.goto(`${url}/#queue`);
+    const panel = page
+      .locator("section")
+      .filter({ has: page.getByRole("heading", { name: "Matrix monitoring", exact: true }) });
+    const body = await panel.innerText();
+    assert.match(body, /stopped · 3 of 4 attempts remaining/);
+    assert.match(body, /Estimated completion · discovery only/);
+    assert.match(body, /Estimated completion · full comparison budget/);
+    assert.match(await panel.locator("tr").filter({ hasText: "MUC" }).innerText(), /294 \/ 300 priced/);
+    assert.match(await panel.locator("tr").filter({ hasText: "KEF" }).innerText(), /Never/);
+    assert.equal(await panel.locator("button").count(), 0);
+    assert.equal(db.prepare("SELECT mode FROM matrix_monitor_control").get()?.mode, "stopped");
+  } finally {
+    await browser.close();
+  }
+});

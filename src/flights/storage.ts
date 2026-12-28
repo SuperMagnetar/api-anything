@@ -76,6 +76,34 @@ export interface LatestFlightPrice {
   };
 }
 
+export function providerTiming(db: DatabaseSync, provider: string) {
+  const id = providerIdSchema.parse(provider);
+  const { lastCheckedAtMs } = db
+    .prepare(`
+        SELECT MAX(checked_at_ms) AS lastCheckedAtMs FROM (
+          SELECT checked_at_ms FROM flight_runs WHERE provider = ?
+          UNION ALL SELECT checked_at_ms FROM calendar_runs WHERE provider = ?
+        )
+      `)
+    .get(id, id) as { lastCheckedAtMs: number | null };
+  const timing = db.prepare("SELECT until_ms FROM flight_provider_cooldowns WHERE provider = ?").get(id) as
+    | { until_ms: number }
+    | undefined;
+  // Observations written before the cooldown table was added still count.
+  const historical = db
+    .prepare(`
+      SELECT checked_at_ms, retry_after_ms FROM flight_runs
+      WHERE provider = ? AND status = 'rate-limited' ORDER BY checked_at_ms DESC, id DESC LIMIT 1
+    `)
+    .get(id) as { checked_at_ms: number; retry_after_ms: number | null } | undefined;
+  const cooldownUntilMs =
+    timing?.until_ms ??
+    (historical
+      ? flightCooldownUntil(historical.checked_at_ms, historical.retry_after_ms ?? DEFAULT_FLIGHT_COOLDOWN_MS)
+      : null);
+  return { lastCheckedAtMs, cooldownUntilMs };
+}
+
 const activeProviderFiles = new Set<string>();
 
 export class FlightStore {
@@ -141,31 +169,7 @@ export class FlightStore {
   }
 
   providerTiming(provider: string) {
-    const id = providerIdSchema.parse(provider);
-    const { lastCheckedAtMs } = this.#db
-      .prepare(`
-        SELECT MAX(checked_at_ms) AS lastCheckedAtMs FROM (
-          SELECT checked_at_ms FROM flight_runs WHERE provider = ?
-          UNION ALL SELECT checked_at_ms FROM calendar_runs WHERE provider = ?
-        )
-      `)
-      .get(id, id) as { lastCheckedAtMs: number | null };
-    const timing = this.#db.prepare("SELECT until_ms FROM flight_provider_cooldowns WHERE provider = ?").get(id) as
-      | { until_ms: number }
-      | undefined;
-    // Observations written before the cooldown table was added still count.
-    const historical = this.#db
-      .prepare(`
-      SELECT checked_at_ms, retry_after_ms FROM flight_runs
-      WHERE provider = ? AND status = 'rate-limited' ORDER BY checked_at_ms DESC, id DESC LIMIT 1
-    `)
-      .get(id) as { checked_at_ms: number; retry_after_ms: number | null } | undefined;
-    const cooldownUntilMs =
-      timing?.until_ms ??
-      (historical
-        ? flightCooldownUntil(historical.checked_at_ms, historical.retry_after_ms ?? DEFAULT_FLIGHT_COOLDOWN_MS)
-        : null);
-    return { lastCheckedAtMs, cooldownUntilMs };
+    return providerTiming(this.#db, provider);
   }
 
   record(

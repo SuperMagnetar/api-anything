@@ -14,6 +14,7 @@ interface Sweep {
   store: FlightStore;
   watch: CalendarWatch;
   start: string;
+  singlePair: boolean;
   checkpoints: Set<number>;
   now: () => number;
   pace: () => Promise<void>;
@@ -36,6 +37,7 @@ export async function verifyMatrixDeals({
   store,
   watch,
   start,
+  singlePair,
   checkpoints,
   now,
   pace,
@@ -44,14 +46,64 @@ export async function verifyMatrixDeals({
   signal,
 }: Sweep) {
   const { destination, adults, currency, cabin } = watch;
-  const origins = [...new Set([watch.discoveryAirport, ...watch.secondaryAirports])].filter((o) => o !== destination);
+  // A four-comparison watch can verify all four secondary origins, with OKC indicative only.
+  const origins =
+    singlePair && watch.maxComparisons === watch.secondaryAirports.length
+      ? watch.secondaryAirports
+      : [...new Set([watch.discoveryAirport, ...watch.secondaryAirports])].filter((o) => o !== destination);
   const result = { verified: 0, empty: 0 };
-  const deals = matrixDeals(db, watch, start, now()).filter(
+  let deals = matrixDeals(db, watch, start, now()).filter(
     (d) => checkpoints.has(d.checkedAtMs) && d.departureDate >= day(now()),
   );
-  // Budget includes the discovery airport. Keep each date pair together before advancing.
+  if (singlePair && deals.length) {
+    // Calendar estimates order verification only. Alerts still require an explicit itinerary total.
+    const thresholds = watchThresholds(watch, watch.alertThresholds);
+    const likely = (deal: (typeof deals)[number]) =>
+      Number(meetsFareThreshold(deal.fare, deal.prior ?? undefined, thresholds));
+    const reduction = (deal: (typeof deals)[number]) => (deal.prior ? Math.max(0, 1 - deal.fare / deal.prior) : 0);
+    deals.sort(
+      (a, b) =>
+        likely(b) - likely(a) ||
+        reduction(b) - reduction(a) ||
+        a.fare - b.fare ||
+        a.departureDate.localeCompare(b.departureDate) ||
+        a.returnDate.localeCompare(b.returnDate),
+    );
+    // An interruption must not shift the remaining airports to another pair after midnight.
+    const first = deals[0];
+    db.prepare("INSERT OR IGNORE INTO matrix_monitor_pairs VALUES(?,?,?,?,?)").run(
+      watch.id,
+      start,
+      first.checkedAtMs,
+      first.departureDate,
+      first.returnDate,
+    );
+  }
+  if (singlePair) {
+    const [checked] = checkpoints;
+    const pinned = db
+      .prepare("SELECT departure,return_date FROM matrix_monitor_pairs WHERE watch_id=? AND anchor=? AND checked_ms=?")
+      .get(watch.id, start, checked);
+    deals = deals.filter((d) => d.departureDate === pinned?.departure && d.returnDate === pinned?.return_date);
+    if (pinned && !deals.length) {
+      db.prepare(`UPDATE calendar_watch_jobs SET status='failed', outcome='discovery-expired'
+        WHERE watch_id=? AND sweep=? AND source='live' AND kind='verification' AND verification_provider=?
+        AND status IN ('queued','running') AND json_extract(request,'$.departureDate')=?
+        AND json_extract(request,'$.returnDate')=? AND json_extract(request,'$.destination')=?
+        AND json_extract(request,'$.adults')=?`).run(
+        watch.id,
+        start,
+        matrixId,
+        pinned.departure,
+        pinned.return_date,
+        destination,
+        adults,
+      );
+    }
+  }
+  // Keep each date pair together before advancing.
   const candidates = deals
-    .slice(0, Math.ceil(watch.maxComparisons / origins.length))
+    .slice(0, singlePair ? 1 : Math.ceil(watch.maxComparisons / origins.length))
     .flatMap(({ departureDate, returnDate, checkedAtMs }) =>
       origins.map((origin) => ({
         origin,

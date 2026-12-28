@@ -12,15 +12,10 @@ import { destinationSchedule, refreshWorkload, supported } from "../src/flights/
 import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
 import { destinationPresets, destinationWatch, importCodes } from "./destinations.js";
+import { matrixLimits } from "./matrix-collect.js";
+import { matrixStatus } from "./matrix-status.js";
 import { matrixSummaries } from "./matrix-summary.js";
-import {
-  type AirportCost,
-  airportCostSchema,
-  day,
-  matrixAttemptLimit,
-  type Notifications,
-  notificationsSchema,
-} from "./model.js";
+import { type AirportCost, airportCostSchema, day, type Notifications, notificationsSchema } from "./model.js";
 import { activity, globalDeals, matrixAttempts, watchPrices } from "./queries.js";
 
 export class DashboardState {
@@ -228,7 +223,8 @@ export class DashboardState {
       demo: this.demo,
       scheduler,
       matrixSummaries: this.demo ? [] : matrixSummaries(this.#db, costs, now),
-      matrixLimit: Math.min(matrixAttemptLimit, scheduler.limits.dailyAttempts),
+      matrixMonitor: this.demo ? null : matrixStatus(this.#db, now),
+      matrixLimit: matrixLimits(this.#db, 0).daily,
       matrixAttempts: this.demo ? null : matrixAttempts(this.#db, now),
       now,
       today,

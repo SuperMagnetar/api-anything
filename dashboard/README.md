@@ -176,3 +176,98 @@ Google monitor and its scheduler run independently.
   Stale and superseded prices are excluded. Failure or interruption leaves the pair
   unpublished. A subsequent successful resume can finish an interrupted pair.
   Delivery is local to an open dashboard tab. Initial page load never replays old alerts.
+
+### Matrix monitoring preparation
+
+The development worker performs one bounded turn for a future timer. No timer is
+installed. Manual collection and Google monitoring do not enroll watches or start
+Matrix monitoring. The Matrix control row defaults to `stopped`.
+
+Rehearse enrollment on a private copy of an initialized dashboard database. Use
+the exact reviewed IDs. The preparation tool checks stored routes, enabled status,
+archive state and the enrollment set, and refuses to run unless Matrix is stopped.
+
+```sh
+node --import tsx dashboard/matrix-monitor-prepare.ts --db "${COPY:?}" \
+  --watch rome --watch lisbon --watch auckland --watch okc-dgo \
+  --watch okc-zqn --watch okc-kef --watch okc-nrt --watch okc-kix \
+  --watch okc-icn --watch okc-ams --watch okc-osl --watch okc-hel \
+  --watch okc-otp --watch okc-muc --watch okc-cph --watch okc-vie --watch okc-dub
+```
+
+Preview the next candidate without starting a worker, changing the database or
+contacting a provider. The command opens a read-only SQLite snapshot. An
+unprepared database reports `unprepared`. On a prepared database `next` is a
+candidate, even when stopped. `earliestMs` is the earliest time to recheck
+eligibility in Unix milliseconds. It is null while stopped, under review or
+without eligible watches. Timings and the selected batch can change before
+dispatch. A checkpoint means discovery is already stored for that window.
+
+```sh
+node --import tsx dashboard/matrix-preview.ts --db "${COPY:?}"
+```
+
+- The future `--monitor-once` entry point requires both the existing manual opt-in
+  and `FARE_ATLAS_MATRIX_MONITOR=1`, plus an independently running Matrix control
+  row. No activation is included in preparation. The Google scheduler controls
+  remain separate.
+- Interrupted work takes precedence. Otherwise watches rotate by last service time.
+  Watches with split durations get a four-day head start in this ordering to
+  compensate for compulsory waits between batches. Once a destination reaches
+  its refresh interval (including its priority floor), it moves ahead of
+  non-overdue batches. Overdue destinations rotate oldest first. Watch priority
+  breaks ties. The budget can delay a refresh beyond its target.
+  This adjustment never changes eligibility, cooldowns or limits. Each cycle fixes the first UTC
+  departure day and scans five consecutive 60-day windows. New cycles advance
+  the anchor after the watch refresh interval and priority floor. Dates already
+  past at dispatch are skipped. Returns may extend beyond day 300.
+- One turn checks a single duration batch. The 15 standard watches each need five
+  calendar invocations. Rome needs ten (10–12 and 13–14 nights per window).
+  Lisbon needs fifteen (10–11, 12–13 and 14). Low-cap batches are separated by
+  at least 24 hours. The initial plan needs 100 calendar invocations, at least
+  17 daily allocations before verification, interruptions and manual use.
+- For automated turns only, fresh qualifying pairs that also meet the alert
+  criteria on current calendar evidence get first consideration. A larger
+  percentage drop relative to that pair's earlier complete price wins next,
+  followed by lower group airfare and earlier dates. One selected pair per
+  calendar batch is persisted before verification so a restart cannot switch
+  dates midway through the airport comparison. Only verified totals trigger
+  alerts. Comparisons run across
+  OKC, SWO, TUL, ICT and DFW, subject to the remaining comparison cap for the
+  cycle. Rome has four comparison slots, so OKC remains indicative there and
+  exact verification covers the four secondary airports.
+- The worker uses the manual provider lock, rolling ledger, cooldown and
+  single-request adapter. Exhaustion preserves progress. No attempt is refunded.
+  On resume, expired discovery cannot trigger further checks. Only completed
+  pairs publish summaries. Provider restrictions and unexpected collection errors
+  stop the worker in `review` pending investigation. Never clear checkpoints or
+  the attempt ledger to bypass a hold.
+
+
+#### Matrix budget and progress
+
+The optional `--daily-attempts N` argument to the offline preparation command
+sets the database's Matrix budget while stopped. Omit it to keep the saved
+setting. The effective rolling 24-hour limit is the lowest of the saved
+Matrix budget, the shared monitoring setting and the authorized ceiling of
+six. Values outside 1–6 are refused. Lowering a limit preserves all previously
+used slots. Manual and automated Matrix requests consume the same ledger.
+
+Search queue and the read-only preview share the same estimates. Each last
+priced refresh is the most recent positive calendar checkpoint for the route
+and party, including manual searches. Coverage counts distinguish partial
+results. The two ETA scenarios project one next cycle per eligible destination
+using the current ledger, pacing, delays between split batches and an assumed
+30 seconds per invocation. The comparison scenario spends each watch's
+remaining verification allowance where possible. These are estimates, with
+no allowance for competing manual traffic, future failures, later cycles or
+timer delays. While stopped, both estimates assume an immediate start.
+
+The proposed systemd units in `deploy/fare-atlas-matrix.*` are uninstalled
+templates. The service takes the dashboard database path from monitor.env
+and requires a separate matrix.env with both opt-ins. Each timer turn
+rechecks the persistent Matrix mode, enrollment, cooldown and budget.
+Keep the timer uninstalled, matrix.env absent and Matrix mode stopped
+until separate activation approval. Google monitoring controls do not
+activate Matrix. After a restriction, investigate the provider response
+before leaving review mode. Do not reset attempts or historical data.

@@ -49,6 +49,10 @@ export async function collectMatrix(
     wait?: (ms: number) => Promise<void>;
   } = {},
 ) {
+  return matrixWorker(file, (db, store) => sweep(db, store, id, start, signal, run, now, wait, verify));
+}
+
+export async function matrixWorker<T>(file: string, work: (db: DatabaseSync, store: FlightStore) => Promise<T>) {
   const path = realpathSync(file);
   const store = new FlightStore(path);
   let release: (() => void) | undefined;
@@ -57,7 +61,7 @@ export async function collectMatrix(
     release = await store.claimProvider(matrixId);
     if (!release) throw Error("Matrix worker busy");
     db = openReadWrite(path);
-    return await sweep(db, store, id, start, signal, run, now, wait, verify);
+    return await work(db, store);
   } finally {
     db?.close();
     release?.();
@@ -75,6 +79,9 @@ export function initMatrix(db: DatabaseSync) {
     CREATE TABLE IF NOT EXISTS matrix_windows(
       request TEXT PRIMARY KEY, checked_ms INTEGER NOT NULL, priced INTEGER NOT NULL, expected INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS matrix_budget(
+      id INTEGER PRIMARY KEY CHECK(id=1), daily INTEGER NOT NULL CHECK(daily BETWEEN 1 AND ${matrixAttemptLimit})
+    );
     CREATE TABLE IF NOT EXISTS matrix_attempts(started_ms INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS matrix_attempt_time ON matrix_attempts(started_ms);
     CREATE VIEW IF NOT EXISTS matrix_calendar_prices AS
@@ -85,7 +92,43 @@ export function initMatrix(db: DatabaseSync) {
       WHERE r.provider='ita-matrix' AND r.source='live';`);
 }
 
-async function sweep(
+export function saveMatrixBudget(db: DatabaseSync, daily: number) {
+  if (!Number.isSafeInteger(daily) || daily < 1 || daily > matrixAttemptLimit)
+    throw Error("Outside authorized Matrix budget");
+  db.prepare("INSERT INTO matrix_budget(id,daily) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET daily=excluded.daily").run(
+    daily,
+  );
+}
+
+export function matrixLimits(db: DatabaseSync, minIntervalMs: number) {
+  const configured =
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calendar_scheduler_limits'").get() &&
+    db.prepare("SELECT 1 FROM calendar_scheduler_limits WHERE id=1").get();
+  const settings = configured ? getMonitoringLimits(db) : undefined;
+  const budget = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matrix_budget'").get()
+    ? db.prepare("SELECT daily FROM matrix_budget WHERE id=1").get()?.daily
+    : undefined;
+  const authorized = Number(budget ?? matrixAttemptLimit);
+  if (!Number.isSafeInteger(authorized) || authorized < 1) throw Error("Invalid Matrix budget");
+  return {
+    gap: Math.max(15_000, minIntervalMs, settings?.minimumGapMs ?? 0),
+    daily: Math.min(matrixAttemptLimit, authorized, settings?.dailyAttempts ?? schedulerLimits.dailyAttempts),
+  };
+}
+
+export class MatrixWait extends Error {}
+
+export interface MatrixBatch {
+  window: ReturnType<typeof matrixPlan>[number];
+  allowed: () => boolean;
+}
+
+export function windowKey(start: string, window: MatrixBatch["window"]) {
+  // Older multi-adult checkpoints only counted coverage and contain no prices.
+  return JSON.stringify({ start, ...window, ...(window.adults > 1 ? { basis: "per-person" } : {}) });
+}
+
+export async function sweep(
   db: DatabaseSync,
   store: FlightStore,
   id: string,
@@ -95,6 +138,7 @@ async function sweep(
   now: () => number,
   wait: (ms: number) => Promise<void>,
   verify: boolean,
+  batch?: MatrixBatch,
 ) {
   initMatrix(db);
   const history = new CalendarHistory(db);
@@ -109,17 +153,8 @@ async function sweep(
     return watch;
   }
   const watch = current();
-  const windows = matrixPlan(watch, start);
-  function limits() {
-    const configured =
-      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calendar_scheduler_limits'").get() &&
-      db.prepare("SELECT 1 FROM calendar_scheduler_limits WHERE id=1").get();
-    const settings = configured ? getMonitoringLimits(db) : undefined;
-    return {
-      gap: Math.max(15_000, watch.minIntervalMs, settings?.minimumGapMs ?? 0),
-      daily: Math.min(matrixAttemptLimit, settings?.dailyAttempts ?? schedulerLimits.dailyAttempts),
-    };
-  }
+  const windows = batch ? [batch.window] : matrixPlan(watch, start);
+  const limits = () => matrixLimits(db, watch.minIntervalMs);
   let sent = 0;
   function delayUntilSend() {
     const { gap, daily } = limits();
@@ -128,10 +163,14 @@ async function sweep(
     if (sent >= matrixAttemptLimit || used === null || used >= daily) throw new MatrixStop("budget-exhausted");
     const { cooldownUntilMs, lastCheckedAtMs } = store.providerTiming(matrixId);
     const delay = Math.max(cooldownUntilMs ?? 0, lastCheckedAtMs === null ? 0 : lastCheckedAtMs + gap) - at;
-    if (delay > gap || delay > 120_000) throw Error("Matrix cooldown");
+    if (delay > gap || delay > 120_000) {
+      if (batch) throw new MatrixWait("Matrix cooldown");
+      throw Error("Matrix cooldown");
+    }
     return delay;
   }
   async function pace() {
+    if (batch && !batch.allowed()) throw Error("Matrix monitoring paused");
     const delay = delayUntilSend();
     if (delay > 0) {
       await wait(delay);
@@ -139,6 +178,7 @@ async function sweep(
       if (delayUntilSend() > 0) throw Error("Matrix cooldown");
     }
     signal.throwIfAborted();
+    if (batch && !batch.allowed()) throw Error("Matrix monitoring paused");
     if (JSON.stringify(current()) !== JSON.stringify(watch)) throw Error("Watch changed");
   }
   async function send(args: string[]) {
@@ -161,8 +201,7 @@ async function sweep(
   const checkpoints = new Set<number>();
   const summary = { windows: windows.length, resumed: 0, priced: 0, expected: 0, verified: 0, empty: 0 };
   for (const window of windows) {
-    // Older multi-adult checkpoints only counted coverage and contain no prices.
-    const key = JSON.stringify({ start, ...window, ...(watch.adults > 1 ? { basis: "per-person" } : {}) });
+    const key = windowKey(start, window);
     const done = db.prepare("SELECT checked_ms,priced,expected FROM matrix_windows WHERE request=?").get(key);
     if (done) {
       checkpoints.add(Number(done.checked_ms));
@@ -204,7 +243,19 @@ async function sweep(
     }
   }
   if (verify && watch.maxComparisons) {
-    const result = await verifyMatrixDeals({ db, store, watch, start, checkpoints, now, pace, send, complete, signal });
+    const result = await verifyMatrixDeals({
+      db,
+      store,
+      watch,
+      start,
+      checkpoints,
+      now,
+      pace,
+      send,
+      complete,
+      signal,
+      singlePair: !!batch,
+    });
     Object.assign(summary, result);
   }
   return summary;

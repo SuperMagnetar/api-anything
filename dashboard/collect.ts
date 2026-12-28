@@ -4,12 +4,14 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { MatrixStop } from "../src/flights/calendar/matrix.js";
 import { collectMatrix, matrixCommandFailure } from "./matrix-collect.js";
+import { monitorOnce } from "./matrix-monitor.js";
 
 try {
   const {
-    values: { backend, db, watch, start, verify },
+    values: { backend, db, watch, start, verify, "monitor-once": monitor },
   } = parseArgs({
     options: {
+      "monitor-once": { type: "boolean" },
       backend: { type: "string" },
       db: { type: "string" },
       watch: { type: "string" },
@@ -17,12 +19,18 @@ try {
       verify: { type: "boolean", default: false },
     },
   });
-  if (process.env.FARE_ATLAS_MATRIX !== "1" || backend !== "matrix" || !db || !watch) throw Error("Disabled");
+  if (process.env.FARE_ATLAS_MATRIX !== "1" || backend !== "matrix" || !db) throw Error("Disabled");
   const controller = new AbortController();
   for (const name of ["SIGINT", "SIGTERM"]) process.once(name, () => controller.abort());
-  const date = z.iso.date().parse(start ?? new Date().toISOString().slice(0, 10));
-  console.log(JSON.stringify({ start: date, backend }));
-  console.log(JSON.stringify(await collectMatrix(db, watch, date, controller.signal, runMatrix, { verify })));
+  if (monitor) {
+    if (watch || start || verify || process.env.FARE_ATLAS_MATRIX_MONITOR !== "1") throw Error("Disabled");
+    console.log(JSON.stringify(await monitorOnce(db, controller.signal, runMatrix)));
+  } else {
+    if (!watch) throw Error("Missing watch");
+    const date = z.iso.date().parse(start ?? new Date().toISOString().slice(0, 10));
+    console.log(JSON.stringify({ start: date, backend }));
+    console.log(JSON.stringify(await collectMatrix(db, watch, date, controller.signal, runMatrix, { verify })));
+  }
 } catch (error) {
   if (error instanceof MatrixStop) console.error(JSON.stringify({ reason: error.reason, dates: error.dates }));
   console.error(
