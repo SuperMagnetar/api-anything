@@ -6,6 +6,25 @@ from pathlib import Path
 from threading import Lock
 
 
+def report_hold(result):
+    # The pinned client can return an HTTPStatusError instead of raising it.
+    response = getattr(result, "response", None)
+    if response is None:
+        return
+    if response.status_code in (401, 403, 429):
+        print(response.status_code, file=sys.stderr)
+    value = response.headers.get("Retry-After")
+    if value:
+        from email.utils import parsedate_to_datetime
+        from time import time
+        from math import ceil
+        try:
+            delay = int(value) if value.isdecimal() else ceil(parsedate_to_datetime(value).timestamp() - time())
+        except (TypeError, ValueError, OverflowError):
+            delay = 900
+        print("Retry-After:", max(0, delay), file=sys.stderr)
+
+
 def install_guard(client, stamina, command, adults):
     if command not in ("calendar", "search") or not 1 <= adults <= 9:
         raise ValueError("Unsupported Matrix request")
@@ -29,7 +48,13 @@ def install_guard(client, stamina, command, adults):
                 or inputs.get("currency", "USD") != "USD" or not slot.acquire(False)):
             raise RuntimeError("Matrix request refused")
         # Never release the slot, including on a timeout or a rejected response.
-        return await post(self, url, body, cache=False)
+        try:
+            result = await post(self, url, body, cache=False)
+        except Exception as exc:
+            report_hold(exc)
+            raise
+        report_hold(result)
+        return result
 
     client.MatrixClient.__init__ = limited
     client.MatrixClient._post_once = once

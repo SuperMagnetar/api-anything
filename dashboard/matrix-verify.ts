@@ -10,6 +10,8 @@ import { day, staleAfterMs } from "./model.js";
 import { matrixDeals } from "./queries.js";
 
 interface Sweep {
+  independentOrigin?: string;
+  discoveryStart: string;
   db: DatabaseSync;
   store: FlightStore;
   watch: CalendarWatch;
@@ -38,6 +40,8 @@ export async function verifyMatrixDeals({
   watch,
   start,
   singlePair,
+  discoveryStart,
+  independentOrigin,
   checkpoints,
   now,
   pace,
@@ -47,14 +51,18 @@ export async function verifyMatrixDeals({
 }: Sweep) {
   const { destination, adults, currency, cabin } = watch;
   // A four-comparison watch can verify all four secondary origins, with OKC indicative only.
-  const origins =
-    singlePair && watch.maxComparisons === watch.secondaryAirports.length
+  const origins = independentOrigin
+    ? [independentOrigin]
+    : singlePair && watch.maxComparisons === watch.secondaryAirports.length
       ? watch.secondaryAirports
       : [...new Set([watch.discoveryAirport, ...watch.secondaryAirports])].filter((o) => o !== destination);
   const result = { verified: 0, empty: 0 };
-  let deals = matrixDeals(db, watch, start, now()).filter(
-    (d) => checkpoints.has(d.checkedAtMs) && d.departureDate >= day(now()),
-  );
+  let deals = matrixDeals(
+    db,
+    independentOrigin ? { ...watch, discoveryAirport: independentOrigin } : watch,
+    discoveryStart,
+    now(),
+  ).filter((d) => checkpoints.has(d.checkedAtMs) && d.departureDate >= day(now()));
   if (singlePair && deals.length) {
     // Calendar estimates order verification only. Alerts still require an explicit itinerary total.
     const thresholds = watchThresholds(watch, watch.alertThresholds);
@@ -90,7 +98,7 @@ export async function verifyMatrixDeals({
         WHERE watch_id=? AND sweep=? AND source='live' AND kind='verification' AND verification_provider=?
         AND status IN ('queued','running') AND json_extract(request,'$.departureDate')=?
         AND json_extract(request,'$.returnDate')=? AND json_extract(request,'$.destination')=?
-        AND json_extract(request,'$.adults')=?`).run(
+        AND json_extract(request,'$.adults')=? AND (? IS NULL OR json_extract(request,'$.origin')=?)`).run(
         watch.id,
         start,
         matrixId,
@@ -98,6 +106,8 @@ export async function verifyMatrixDeals({
         pinned.return_date,
         destination,
         adults,
+        independentOrigin ?? null,
+        independentOrigin ?? null,
       );
     }
   }
@@ -137,7 +147,10 @@ export async function verifyMatrixDeals({
       } catch (error) {
         const checkedAtMs = now();
         store.holdProvider(matrixId, 900000, checkedAtMs);
-        if (signal.aborted) {
+        if (
+          signal.aborted &&
+          !(error instanceof MatrixStop && ["access-denied", "rate-limited", "challenge"].includes(error.reason))
+        ) {
           store.watches.defer(job.id);
           signal.throwIfAborted();
         }

@@ -99,20 +99,42 @@ database remain at that path. Do not drop columns or reuse a stale WAL. Verify
 Check original watch and cost settings, alerts and history before reopening the
 previous service. Keep Matrix disabled.
 
-## Offline scheduler release checks
+## Independent route release
 
-The scheduler adds matrix_budget, matrix_monitor_control, matrix_monitor_watches,
-matrix_monitor_progress and matrix_monitor_pairs. Rehearse the explicit enrollment
-command in [the dashboard guide](README.md#matrix-monitoring-preparation) on
-the migrated copy. Rerun it to verify idempotence. Confirm the preview shows
-stopped mode, no execution time, all 17 destinations, unchanged attempts and
-the authorized effective cap. Check the destination coverage and both ETA
-columns in Search queue. Validate the proposed units offline with
-`systemd-analyze verify deploy/fare-atlas-matrix.service deploy/fare-atlas-matrix.timer`.
+Disable the legacy Google monitor at boot. Keep both monitoring workers
+inactive and the Matrix timer disabled. Stop the dashboard before the final
+backup. With the backup verified as above, run the first two commands twice
+on the rehearsal copy. Repeat on the production database only after checking
+the rehearsal.
 
-After deployment approval, use the same offline preparation on the live
-database during the stopped-writer maintenance window. Keep the separate
-Matrix service and timer uninstalled. Verify history and the attempt ledger
-before reopening the dashboard. Activation requires separate approval.
-For rollback, ensure the Matrix timer and worker are inactive before following
-the backup restoration procedure above.
+```sh
+node --import tsx dashboard/matrix-routes-prepare.ts --db "$SAVE/rehearsal.sqlite"
+node --import tsx dashboard/matrix-preview.ts --db "$SAVE/rehearsal.sqlite"
+node --import tsx dashboard/matrix-routes-prepare.ts --db "$DB"
+node --import tsx dashboard/matrix-preview.ts --db "$DB"
+```
+
+Preparation requires the 17 original watches and stopped Matrix control.
+It normalizes priority, archives FCO, AKL, DUB and KIX, and enrolls the
+remaining 13. It adds the attempt kind, persistent suspension, cycle and
+task tables. Compare all history, thresholds, costs, jobs, attempts and
+alerts with the backup. Verify integrity, foreign keys, stopped mode, no
+execution time, 65 routes, 325 windows and the effective six-request limit.
+Start only the dashboard and inspect Search queue, Settings and history.
+On failure follow Rollback above with all writers stopped.
+
+Each pair starts its rolling 300 departures on its first search. The worker
+visits every pair before advancing to the next block. A long outage can
+expire departure dates. The worker skips past dates and retains checkpoints.
+The next sweep waits for completion and at least 24 hours from the start.
+One qualifying pair per block can be verified within existing watch caps.
+The dashboard must be open for local notifications. Estimates assume no
+verification, interruptions or manual usage.
+
+Use matrix-monitor-prepare.ts with the 13 enrolled watch IDs and
+`--daily-attempts` while stopped to configure a lower cap from 1 to 6.
+Never clear attempts, checkpoints or provider cooldowns. A restriction sets
+a persistent review hold, including for manual requests. Stop the timer,
+investigate the cause and confirm provider permission before any operator
+recovery. Expiration alone does not authorize a retry. Live activation
+requires separate approval.

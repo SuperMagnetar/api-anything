@@ -16,7 +16,13 @@ export function finishPair(db: DatabaseSync, watch: string, sweep: string, pair:
   `).run(
     watch,
     sweep,
-    JSON.stringify([pair[0].destination, pair[0].departureDate, pair[0].returnDate, pair[0].adults]),
+    JSON.stringify([
+      pair[0].destination,
+      pair[0].departureDate,
+      pair[0].returnDate,
+      pair[0].adults,
+      ...(pair.length === 1 ? [pair[0].origin] : []),
+    ]),
     watch,
     sweep,
     matrixId,

@@ -14,7 +14,10 @@ import asyncio,runpy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-install = runpy.run_path("dashboard/matrix_once.py")["install_guard"]
+guard = runpy.run_path("dashboard/matrix_once.py")
+install = guard["install_guard"]
+response=SimpleNamespace(status_code=429,headers={"Retry-After":"5400","other":"private"})
+guard["report_hold"](SimpleNamespace(response=response))
 async def check(command,name,adults):
     sent=[]
     class Fake:
@@ -49,4 +52,5 @@ asyncio.run(check("search","specificDatesSlice",3))
     { encoding: "utf8", timeout: 5000 },
   );
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "429\nRetry-After: 5400\n");
 });

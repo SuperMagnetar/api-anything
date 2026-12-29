@@ -418,7 +418,7 @@ test("a restriction stops exact verification, preserves earlier airports and hol
   assert.equal(count("flight_options"), 1);
   assert.equal(store.watches.jobs()[1].status, "failed");
   assert.equal(store.watches.alerts(watch.id).length, 1);
-  await assert.rejects(collect(run, start, true), /cooldown/);
+  await assert.rejects(collect(run, start, true), /suspended pending review/);
   assert.equal(calls.length, 3);
 });
 test("partial, stale and over-budget calendar candidates cannot trigger extra itinerary requests", async (t) => {
@@ -511,9 +511,9 @@ test("a failed calendar request still consumes a slot until it leaves the 24-hou
   setMonitoringLimits(db, { dailyAttempts: 1, minimumGapMs: 30000, reuseRouteSessions: false });
   await assert.rejects(
     collect(async () => {
-      throw new MatrixStop("challenge");
+      throw new MatrixStop("timeout");
     }),
-    /challenge/,
+    /timeout/,
   );
   advance(86_399_999);
   await assert.rejects(
@@ -548,4 +548,20 @@ test("Matrix enforces the six-attempt ceiling across manual launches and higher 
     /budget-exhausted/,
   );
   assert.equal(count("matrix_attempts"), 6);
+});
+
+test("manual Matrix requests stay suspended beyond budget expiry following a challenge", async (t) => {
+  const { collect, count, advance } = comparisonSetup(t);
+  await assert.rejects(
+    collect(async () => {
+      throw new MatrixStop("challenge");
+    }),
+    /challenge/,
+  );
+  advance(86400001);
+  await assert.rejects(
+    collect(async () => assert.fail("blocked request replayed")),
+    /suspended pending review/,
+  );
+  assert.equal(count("matrix_attempts"), 1);
 });

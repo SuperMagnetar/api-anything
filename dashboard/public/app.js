@@ -68,12 +68,36 @@ async function api(path, data) {
   return result;
 }
 
+let selectedOrigin;
+let summaryCursor;
+function matrixMessages(rows) {
+  const previous = summaryCursor;
+  summaryCursor = Math.max(previous ?? 0, ...rows.map((r) => r.id));
+  if (previous === undefined || state.notifications.channel === "off") return [];
+  const messages = rows.filter((r) => r.id > previous).map(matrixMessage);
+  for (const body of messages) desktop("Fare Atlas · Matrix", body);
+  return messages;
+}
+let polling = false;
+setInterval(async () => {
+  if (polling || !state?.matrixMonitor?.independent || state.notifications.channel === "off") return;
+  polling = true;
+  try {
+    const messages = matrixMessages(await api("/api/matrix-alerts"));
+    if (messages.length) notify(messages.join(" · "));
+  } catch {
+    /* Keep the delivery cursor through temporary dashboard outages. */
+  } finally {
+    polling = false;
+  }
+}, 1000);
 async function load(announce = false) {
   const initialized = !!state;
-  const previousSummaryId = Math.max(0, ...(state?.matrixSummaries ?? []).map((row) => row.id));
+
   const previousAlertId = Math.max(0, ...(state?.alerts ?? []).map((alert) => alert.id));
   const requestId = ++refreshId;
   const params = new URLSearchParams();
+  if (selectedOrigin) params.set("origin", selectedOrigin);
   if (watchId) params.set("watch", watchId);
   if (from) params.set("from", from);
   if (pair) {
@@ -87,13 +111,13 @@ async function load(announce = false) {
     state = next;
     watchId = state.watch?.id;
     render();
+    const messages = matrixMessages(state.matrixSummaries);
     if (initialized && state.notifications.channel !== "off") {
       const newAlerts = announce
         ? state.alerts.filter((alert) => alert.provider !== "ita-matrix" && alert.id > previousAlertId)
         : [];
       deliverDesktop(newAlerts);
-      const messages = state.matrixSummaries.filter((row) => row.id > previousSummaryId).map(matrixMessage);
-      for (const body of messages) desktop("Fare Atlas · Matrix", body);
+
       if (newAlerts.length) messages.push(`${newAlerts.length} new fare alerts.`);
       if (messages.length) notify(messages.join(" · "));
     }
@@ -112,10 +136,10 @@ function heading(title, detail, controls = "") {
 function watchPicker() {
   const options = state.watches.filter((watch) => !watch.archived || watch.id === watchId);
   return options.length
-    ? `<select id="watch-picker" aria-label="Destination watch">${options
+    ? `${state.matrixMonitor?.independent ? `<select id="origin-picker" aria-label="Departure airport">${state.matrixMonitor.origins.map((o) => `<option ${state.selectedOrigin === o ? "selected" : ""}>${escape(o)}</option>`).join("")}</select>` : ""}<select id="watch-picker" aria-label="Destination watch">${options
         .map(
           (watch) => `
-    <option value="${escape(watch.id)}" ${watch.id === watchId ? "selected" : ""}>${name(watch)} · ${route(watch.discoveryAirport, watch.destination)}</option>`,
+    <option value="${escape(watch.id)}" ${watch.id === watchId ? "selected" : ""}>${name(watch)} · ${route(state.selectedOrigin ?? watch.discoveryAirport, watch.destination)}</option>`,
         )
         .join("")}</select>`
     : "";
@@ -174,7 +198,7 @@ function deals() {
       ? `<ul class="list deals-list">${rows
           .map(
             (row) => `<li><div>
-        <button class="link" data-deal-watch="${escape(row.watchId)}" data-pair="${row.departureDate}/${row.returnDate}">
+        <button class="link" data-origin="${escape(row.origin)}" data-deal-watch="${escape(row.watchId)}" data-pair="${row.departureDate}/${row.returnDate}">
           ${name(row)} · ${route(row.origin, row.destination)}</button>
         <small>${dateLabel(row.departureDate)} to ${dateLabel(row.returnDate)} · ${row.nights} nights · ${count(row.matches)} qualifying trips</small>
       </div><div class="num"><strong>${money(row.fare, row.currency)}</strong>
@@ -238,6 +262,7 @@ function schedulerReason(reason) {
 }
 
 function schedulerPanel() {
+  if (state.matrixMonitor?.independent) return "";
   const scheduler = state.scheduler;
   const totals = scheduler.totals;
   const online = scheduler.serviceOnline;
@@ -322,6 +347,25 @@ function matrixPanel() {
       empty("No Matrix watches enrolled."),
     );
   const time = (ms) => (ms == null ? "—" : escape(new Date(ms).toLocaleString()));
+  if (m.independent) {
+    if (m.invalid)
+      return panel(
+        "Matrix monitoring",
+        "Review required",
+        "Restore the enrolled route configuration before continuing.",
+      );
+    return panel(
+      "Matrix monitoring",
+      `${escape(m.status)} · ${count(m.remaining)} of ${count(m.limit)} requests left in the rolling 24 hours`,
+      `${m.hold ? `<p role="alert">Suspended · ${escape(m.hold.reason)} · operator review required. Cooldown until ${time(m.cooldownAt)}.</p>` : ""}
+ <p>Target every 24 hours · 65 routes · 325 calendar requests · 97,500 potential fares. Current budget cannot sustain daily coverage.</p>
+ <p>Today (UTC) · ${count(m.today)} calendar attempts. Last 24 hours · ${count(m.calendar)} calendar + ${count(m.verification)} verification · ${count(m.used)} total including manual attempts.</p>
+ <p>Sweep from ${escape(m.anchor)} · ${count(m.completed)} / 325 windows · ${count(m.skipped)} expired · ${count(m.priced)} prices in ${count(m.expected)} searched combinations.</p>
+ <p>Next · ${m.next ? route(m.next.origin, m.next.destination) : "Sweep complete"} · eligible ${time(m.earliestMs)} · discovery estimate ${time(m.calendarEtaMs)} assuming continuous operation from now, 30 seconds per response and no verification.</p>
+ <div class="scroll"><table><thead><tr><th>Route</th><th>Windows</th><th>Fares / searched</th><th>Last refresh this sweep</th></tr></thead>
+ <tbody>${m.destinations.map((d) => `<tr><td>${route(d.origin, d.destination)}</td><td>${count(d.completed)} / 5</td><td>${count(d.priced)} / ${count(d.expected)}</td><td>${time(d.lastRefreshMs)}</td></tr>`).join("")}</tbody></table></div>`,
+    );
+  }
   const candidate = m.next;
   return panel(
     "Matrix monitoring",
@@ -375,6 +419,7 @@ function queue(compact = false) {
 }
 
 function workload() {
+  if (state.matrixMonitor?.independent) return "";
   const estimate = state.workload;
   return panel(
     "Estimated workload",
@@ -401,7 +446,7 @@ function overview() {
   const watch = state.watch;
   const best = prices?.deals[0];
   const headingText = watch
-    ? `${name(watch)} · ${route(watch.discoveryAirport, watch.destination)} · ${watch.minNights}–${watch.maxNights} nights`
+    ? `${name(watch)} · ${route(state.selectedOrigin ?? watch.discoveryAirport, watch.destination)} · ${watch.minNights}–${watch.maxNights} nights`
     : "Calendar-first discovery and exact-date comparisons";
   return (
     heading("Flight overview", headingText, `${watchPicker()}<button class="primary" data-new>Add watch</button>`) +
@@ -430,7 +475,7 @@ function watchlist() {
       <div class="badges">${tag(watch.archived ? "archived" : watch.enabled ? "active" : "disabled")}${tag(`${watch.priority}-priority`)}</div><h2>${name(watch)}</h2>
       <p>${route(watch.discoveryAirport, watch.destination)} · ${watch.minNights}–${watch.maxNights} nights · ${watch.bookingHorizonDays}-day horizon</p>
       <p>${escape(watch.secondaryAirports.join(", ") || "No secondary airports")}${watch.alternativeDestinations.length ? ` · Alternatives ${escape(watch.alternativeDestinations.join(", "))}` : ""}</p>
-      <p>${escape(summarizeThreshold(watch.discoveryThresholds, watch.currency))} · ${watch.thresholdBasis === "person" ? "per person" : "whole party"} · Refresh ${Math.max(watch.refreshDays, state.demo ? 0 : (state.scheduler.limits.minimumRefreshDays?.[watch.priority] ?? 0))}d after a sweep</p>
+      <p>${escape(summarizeThreshold(watch.discoveryThresholds, watch.currency))} · ${watch.thresholdBasis === "person" ? "per person" : "whole party"} · ${state.matrixMonitor?.independent ? "Matrix target every 24 hours" : `Refresh ${Math.max(watch.refreshDays, state.demo ? 0 : (state.scheduler.limits.minimumRefreshDays?.[watch.priority] ?? 0))}d after a sweep`}</p>
       <div class="actions"><button data-watch="${escape(watch.id)}">Open</button><button data-edit="${escape(watch.id)}">Edit</button>
       <button data-enable="${escape(watch.id)}" data-enabled="${watch.enabled}">${watch.enabled ? "Disable" : "Enable"}</button>
       <button data-archive="${escape(watch.id)}" data-archived="${watch.archived}">${watch.archived ? "Restore" : "Archive"}</button></div>
@@ -497,6 +542,13 @@ function refreshEstimate(dailyAttempts, gapSeconds) {
 }
 
 function monitoringSettings() {
+  const m = state.matrixMonitor;
+  if (m?.independent)
+    return panel(
+      "Matrix limits",
+      "One worker · Google monitoring disabled",
+      `<p>${count(m.limit)} requests per rolling day shared by discovery, verification and manual searches. Minimum pause ${count(m.gap / 1000)} seconds after completion.</p><p>Five independent origins · one adult · economy · USD · five 60-day windows with 10–14 nights grouped. Budget changes require operator configuration.</p>`,
+    );
   const limits = state.scheduler.limits;
   if (!state.scheduler.controls || !limits.minimumAllowedGapMs) return "";
   return panel(
@@ -716,6 +768,11 @@ document.addEventListener("click", async (event) => {
     } else if ("simulate" in dataset) await simulate(button);
     else if ("manualCalendar" in dataset) openManualCalendar();
     else if (dataset.pair) {
+      if (dataset.dealWatch) {
+        watchId = dataset.dealWatch;
+        if (state.matrixMonitor?.independent) selectedOrigin = dataset.origin;
+        from = dataset.pair.split("/")[0];
+      }
       pair = dataset.pair.split("/");
       await load();
     } else if (dataset.window) {
@@ -741,6 +798,11 @@ document.addEventListener("click", async (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  if (event.target.id === "origin-picker") {
+    selectedOrigin = event.target.value;
+    pair = undefined;
+    void load();
+  }
   if (event.target.id === "watch-picker") void selectWatch(event.target.value);
   if (event.target.id === "start" && event.target.value) {
     from = event.target.value;

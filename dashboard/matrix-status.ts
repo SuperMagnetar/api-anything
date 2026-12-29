@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import { matrixLimits, windowKey } from "./matrix-collect.js";
 import { matrixSchedule, rotationOrder } from "./matrix-monitor.js";
+import { routeStatus } from "./matrix-routes.js";
+import { routeProfile } from "./matrix-safety.js";
 
 const dayMs = 86_400_000;
 type Schedule = ReturnType<typeof matrixSchedule>;
@@ -55,6 +57,7 @@ function forecast(db: DatabaseSync, at: number, { info, candidates }: Schedule, 
 export function matrixStatus(db: DatabaseSync, at: number) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matrix_monitor_control'").get())
     return null;
+  if (routeProfile(db)) return routeStatus(db, at);
   const schedule = matrixSchedule(db, at);
   const { info, candidates } = schedule;
   const discovery = forecast(db, at, schedule, false);

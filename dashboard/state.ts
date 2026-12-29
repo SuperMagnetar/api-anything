@@ -13,6 +13,8 @@ import { openReadWrite } from "../src/sqlite.js";
 import { demoCosts, seedDemo } from "./demo.js";
 import { destinationPresets, destinationWatch, importCodes } from "./destinations.js";
 import { matrixLimits } from "./matrix-collect.js";
+import { origins } from "./matrix-routes.js";
+import { routeProfile } from "./matrix-safety.js";
 import { matrixStatus } from "./matrix-status.js";
 import { matrixSummaries } from "./matrix-summary.js";
 import { type AirportCost, airportCostSchema, day, type Notifications, notificationsSchema } from "./model.js";
@@ -162,7 +164,7 @@ export class DashboardState {
     return {
       ...snapshot,
       refreshWorkload: refreshWorkload(active, day(this.clock())),
-      controls: this.schedulerControls && !this.demo,
+      controls: this.schedulerControls && !this.demo && !routeProfile(this.#db),
       ...timing,
       nextExecutionMs:
         snapshot.mode === "running" && snapshot.serviceOnline && next.length
@@ -193,7 +195,10 @@ export class DashboardState {
     return this.scheduler();
   }
 
-  snapshot(id?: string, from?: string, selected?: { departureDate: string; returnDate: string }) {
+  summaries() {
+    return this.demo ? [] : matrixSummaries(this.#db, this.costs(), this.clock());
+  }
+  snapshot(id?: string, from?: string, selected?: { departureDate: string; returnDate: string }, origin?: string) {
     const now = this.clock();
     const today = day(now);
     const watches = this.watches();
@@ -202,6 +207,8 @@ export class DashboardState {
       watches.find((row) => this.demo && row.id === "rome" && !row.archived && row.enabled) ??
       watches.find((row) => !row.archived && row.enabled);
     const costs = this.costs();
+    const managed = routeProfile(this.#db);
+    const selectedOrigin = managed && origin && origins.includes(origin) ? origin : watch?.discoveryAirport;
     const scheduler = this.scheduler();
     const progress = scheduler.upcoming.find((row) => row.watchId === watch?.id);
     const nextSweepDate =
@@ -223,6 +230,7 @@ export class DashboardState {
       demo: this.demo,
       scheduler,
       matrixSummaries: this.demo ? [] : matrixSummaries(this.#db, costs, now),
+      selectedOrigin,
       matrixMonitor: this.demo ? null : matrixStatus(this.#db, now),
       matrixLimit: matrixLimits(this.#db, 0).daily,
       matrixAttempts: this.demo ? null : matrixAttempts(this.#db, now),
@@ -253,7 +261,13 @@ export class DashboardState {
         ? watchPrices(
             this.#db,
             this.store,
-            watch,
+            managed && selectedOrigin
+              ? {
+                  ...watch,
+                  discoveryAirport: selectedOrigin,
+                  secondaryAirports: origins.filter((o) => o !== selectedOrigin),
+                }
+              : watch,
             from ?? watch.departureDate ?? today,
             costs,
             now,
@@ -261,7 +275,13 @@ export class DashboardState {
             this.demo,
           )
         : null,
-      globalDeals: globalDeals(this.#db, watches, today, now, this.demo),
+      globalDeals: globalDeals(
+        this.#db,
+        managed ? watches.flatMap((w) => origins.map((discoveryAirport) => ({ ...w, discoveryAirport }))) : watches,
+        today,
+        now,
+        this.demo,
+      ),
       ...activity(this.#db, this.store, this.demo),
     };
   }

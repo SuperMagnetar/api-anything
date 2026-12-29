@@ -5,6 +5,8 @@ import { providerTiming } from "../src/flights/storage.js";
 import { type CalendarWatch, calendarWatchSchema, watchPriority } from "../src/flights/watch/model.js";
 import { watchRefreshDays } from "../src/flights/watch/scheduler-plan.js";
 import { initMatrix, MatrixWait, matrixLimits, matrixWorker, sweep, windowKey } from "./matrix-collect.js";
+import { routeTurn } from "./matrix-routes.js";
+import { routeProfile } from "./matrix-safety.js";
 import { dateSchema, day, offset } from "./model.js";
 import { matrixAttempts } from "./queries.js";
 
@@ -192,6 +194,7 @@ export function monitorOnce(
 ) {
   return matrixWorker(file, async (db, store) => {
     initMatrixMonitor(db);
+    if (routeProfile(db)) return routeTurn(db, store, signal, run, now, wait);
     const enabled = () => db.prepare("SELECT mode FROM matrix_monitor_control WHERE id=1").get()?.mode === "running";
     if (!enabled())
       return { status: String(db.prepare("SELECT mode FROM matrix_monitor_control WHERE id=1").get()?.mode) };

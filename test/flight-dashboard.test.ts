@@ -622,7 +622,7 @@ test("Matrix scheduler panel shows conditional ETAs, effective budget and partia
   initMatrixMonitor(db);
   saveMatrixBudget(db, 4);
   db.exec("INSERT INTO matrix_monitor_watches VALUES('okc-muc','MUC'),('okc-kef','KEF')");
-  db.prepare("INSERT INTO matrix_attempts VALUES (?)").run(state.clock() - 1000);
+  db.prepare("INSERT INTO matrix_attempts(started_ms) VALUES (?)").run(state.clock() - 1000);
   db.prepare("INSERT INTO matrix_windows VALUES(?,?,?,?)").run(
     JSON.stringify({ origin: "OKC", destination: "MUC", currency: "USD", cabin: "economy", adults: 1 }),
     state.clock() - 3600000,
@@ -650,6 +650,48 @@ test("Matrix scheduler panel shows conditional ETAs, effective budget and partia
     assert.match(await panel.locator("tr").filter({ hasText: "KEF" }).innerText(), /Never/);
     assert.equal(await panel.locator("button").count(), 0);
     assert.equal(db.prepare("SELECT mode FROM matrix_monitor_control").get()?.mode, "stopped");
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Independent Matrix dashboard shows routes, restrictions and selected history without enabling Google", async (t) => {
+  const { url, file, state, get, post } = await fixture(t, false, true);
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
+  const { initMatrixMonitor } = await import("../dashboard/matrix-monitor.js");
+  const { configureRoutes } = await import("../dashboard/matrix-routes.js");
+  const { suspendMatrix } = await import("../dashboard/matrix-safety.js");
+  const { MatrixStop } = await import("../src/flights/calendar/matrix.js");
+  state.importWatches({ codes: "DGO LIS FCO" });
+  initMatrixMonitor(db);
+  configureRoutes(db, state.store);
+  assert.equal((await post("/api/scheduler", { mode: "running" })).status, 403);
+  assert.equal((await (await get("/api/state?origin=ICT")).json()).selectedOrigin, "ICT");
+  suspendMatrix(db, new MatrixStop("challenge"), state.clock());
+  const executablePath = browserChoice()?.bin;
+  if (!executablePath) return t.skip("Chromium unavailable");
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    await page.route("**/*", (route) =>
+      route.request().url().startsWith(`${url}/`) && route.request().method() === "GET"
+        ? route.continue()
+        : route.abort(),
+    );
+    await page.goto(`${url}/#queue`);
+    await page.getByText(/Suspended · challenge/).waitFor();
+    assert.match(await page.locator("main").innerText(), /97,500/);
+    assert.equal(
+      await page.locator("section").filter({ hasText: "Matrix monitoring" }).locator("tbody tr").count(),
+      65,
+    );
+    await page.locator("#origin-picker").selectOption("DFW");
+    await page.waitForFunction(() => document.querySelector("#watch-picker")?.textContent?.includes("DFW"));
+    await page.goto(`${url}/#settings`);
+    await page.getByText(/6 requests per rolling day/).waitFor();
+    assert.equal(await page.locator("#monitoring-limits").count(), 0);
   } finally {
     await browser.close();
   }

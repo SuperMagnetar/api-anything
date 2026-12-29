@@ -297,7 +297,7 @@ test("read-only preview projects shared budget expiry and provider holds without
   assert.equal(stopped.task?.watch.id, watch.id);
   db.exec("UPDATE matrix_monitor_control SET mode='running'");
   setMonitoringLimits(db, { dailyAttempts: 2, minimumGapMs: 30000, reuseRouteSessions: false });
-  for (const age of [5000, 4000, 3000]) db.prepare("INSERT INTO matrix_attempts VALUES(?)").run(at - age);
+  for (const age of [5000, 4000, 3000]) db.prepare("INSERT INTO matrix_attempts(started_ms) VALUES(?)").run(at - age);
   const expiry = at + dayMs - 4000;
   const preview = matrixSchedule(reader, at).info;
   assert.equal(preview.remaining, 0);
@@ -474,4 +474,134 @@ test("a resumed verification never switches a pinned pair after departure", asyn
   assert.equal((await turn(async () => assert.fail("expired verification"))).status, "completed");
   assert.equal(db.prepare("SELECT outcome FROM calendar_watch_jobs").get()?.outcome, "discovery-expired");
   assert.equal(db.prepare("SELECT count(*) n FROM matrix_attempts").get()?.n, 2);
+});
+
+import { configureRoutes, routeStatus } from "../dashboard/matrix-routes.js";
+import { matrixDiagnostic } from "../src/flights/calendar/matrix.js";
+
+function managed(t: TestContext) {
+  const s = setup(t);
+  for (const destination of "MUC ZQN LIS AMS CPH HEL ICN KEF NRT OSL OTP VIE FCO AKL DUB KIX".split(" "))
+    s.store.watches.save({
+      ...watch,
+      id: destination.toLowerCase(),
+      destination,
+      priority: "high",
+      maxCalendarSearches: 2,
+    });
+  configureRoutes(s.db, s.store);
+  return s;
+}
+test("Independent routes preserve enrollment, group durations and resume interrupted verification under one budget", async (t) => {
+  const { db, store, turn, advance, now } = managed(t);
+  configureRoutes(db, store);
+  const initial = routeStatus(db, now());
+  assert.ok("cycleBatches" in initial);
+  assert.equal(initial.status, "stopped");
+  assert.equal(initial.cycleBatches, 325);
+  assert.equal(new Set(initial.destinations.map((d) => d.origin + d.destination)).size, 65);
+  assert.equal(initial.limit, 6);
+  assert.equal(initial.gap, 30000);
+  assert.ok(initial.calendarEtaMs && initial.calendarEtaMs >= now() + 54 * dayMs);
+  assert.equal(store.watches.list().filter((w) => w.enabled && w.priority === "normal").length, 13);
+  assert.equal(db.prepare("SELECT count(*) n FROM airfare_dashboard_archived").get()?.n, 4);
+  db.exec("UPDATE matrix_monitor_control SET mode='running'");
+  const controller = new AbortController();
+  const seen: string[] = [];
+  await assert.rejects(
+    turn(async (args) => {
+      seen.push(args[0]);
+      assert.equal(args[1], "SWO");
+      assert.equal(args[2], "MUC");
+      if (args[0] === "calendar") {
+        assert.equal(args[8], "10-14");
+        return calendar(args, true);
+      }
+      assert.equal(now(), Date.parse(start) + 30000);
+      controller.abort();
+      throw Error("Interrupted");
+    }, controller.signal),
+  );
+  assert.deepEqual(seen, ["calendar", "search"]);
+  advance(901000);
+  await turn(async (args) => {
+    assert.equal(args[0], "search");
+    assert.equal(args[1], "SWO");
+    return exact(args);
+  });
+  const status = routeStatus(db, now());
+  assert.ok("calendar" in status);
+  assert.equal(status.calendar, 1);
+  assert.equal(status.verification, 2);
+  assert.equal(status.priced, 60);
+  assert.equal(status.expected, 300);
+  assert.equal(status.next?.destination, "ZQN");
+  assert.equal(store.watches.alerts("muc").length, 1);
+  assert.equal(db.prepare("SELECT count(*) n FROM matrix_summaries").get()?.n, 1);
+  assert.equal((await turn(async () => assert.fail())).status, "cooldown");
+  for (let i = 0; i < 3; i++) {
+    advance(30000);
+    await turn(async (args) => calendar(args));
+  }
+  advance(30000);
+  assert.equal((await turn(async () => assert.fail())).status, "budget-exhausted");
+  assert.equal(db.prepare("SELECT count(*) n FROM matrix_route_cycles").get()?.n, 1);
+  assert.equal(db.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
+});
+test("Independent routes persist access holds and Retry-After without storing private diagnostics", async (t) => {
+  const { db, turn, advance, now } = managed(t);
+  db.exec("UPDATE matrix_monitor_control SET mode='running'");
+  await assert.rejects(
+    turn(async () => {
+      throw matrixDiagnostic("HTTP 429 secret Retry-After: 10800");
+    }),
+    /rate-limited/,
+  );
+  const hold = routeStatus(db, now()).hold;
+  assert.deepEqual({ ...hold }, { reason: "rate-limited", atMs: now(), untilMs: now() + 10800000 });
+  advance(dayMs);
+  db.exec("UPDATE matrix_monitor_control SET mode='running'");
+  assert.equal((await turn(async () => assert.fail())).status, "review");
+  assert.equal(matrixDiagnostic("403 Retry-After: 4000")?.reason, "access-denied");
+  assert.equal(matrixDiagnostic("captcha Retry-After: 4000")?.reason, "challenge");
+  assert.ok(
+    (matrixDiagnostic(`Retry-After: ${new Date(Date.now() + 3600000).toUTCString()}`)?.retryAfterMs ?? 0) > 3500000,
+  );
+});
+
+test("Independent routes retain all 300 departures per pair over budget delays and roll only after completion", async (t) => {
+  const { db, turn, advance, now } = managed(t);
+  db.exec("UPDATE matrix_monitor_control SET mode='running'");
+  const windows = new Map<string, string[]>();
+  for (let i = 0; i < 325; i++) {
+    if (i) advance(i % 6 === 0 ? dayMs : 30000);
+    const result = await turn(async (args) => {
+      const key = args.slice(1, 3).join("-");
+      const dates = windows.get(key) ?? [];
+      if (dates.length) assert.equal(args[4], offset(dates[0], 60 * dates.length));
+      assert.equal(args[6], offset(args[4], 59));
+      dates.push(args[4]);
+      windows.set(key, dates);
+      const response = JSON.parse(calendar(args));
+      for (const row of response.results)
+        row.row.tripDuration.options = Array.from({ length: 5 }, (_, n) => ({
+          tripLength: n + 10,
+          solutionCount: 1,
+          minPrice: "USD950.00",
+        }));
+      return JSON.stringify(response);
+    });
+    assert.equal(result.status, "completed");
+  }
+  assert.equal(windows.size, 65);
+  assert.equal(db.prepare("SELECT count(*) n FROM calendar_prices").get()?.n, 97500);
+  assert.equal(db.prepare("SELECT count(*) n FROM matrix_route_cycles WHERE finished IS NOT NULL").get()?.n, 1);
+  advance(30000);
+  assert.equal(routeStatus(db, now()).status, "ready");
+  await turn(async (args) => {
+    assert.notEqual(args[4], start);
+    return calendar(args);
+  });
+  assert.equal(db.prepare("SELECT count(*) n FROM matrix_route_cycles").get()?.n, 2);
+  assert.equal(db.prepare("SELECT count(*) n FROM calendar_prices").get()?.n, 97560);
 });

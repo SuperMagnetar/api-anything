@@ -88,6 +88,7 @@ export class MatrixStop extends Error {
       | "unsupported-date"
       | "service-error",
     readonly dates: string[] = [],
+    readonly retryAfterMs?: number,
   ) {
     super(reason);
   }
@@ -96,16 +97,25 @@ export class MatrixStop extends Error {
 // Diagnostics can contain private URLs or session values. Only expose a category and ISO dates.
 export function matrixDiagnostic(text: string): MatrixStop | undefined {
   const normalized = text.replace(/[-_]+/g, " ");
-  if (/rate\s*limit|throttl|retry\s*after|too many requests|\b429\b/i.test(normalized))
-    return new MatrixStop("rate-limited");
+  const retry = text.match(
+    /\bretry[-_ ]after["']?\s*[:=]?\s*["']?(\d+|[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT)/i,
+  )?.[1];
+  const retryAfterMs =
+    retry === undefined
+      ? undefined
+      : /^\d+$/.test(retry)
+        ? Math.min(Number.MAX_SAFE_INTEGER, Number(retry) * 1000)
+        : Math.max(0, Date.parse(retry) - Date.now()) || undefined;
   if (/captcha|challenge|verify (?:you are|you're) (?:a )?human|unusual traffic|bot detection/i.test(normalized))
-    return new MatrixStop("challenge");
+    return new MatrixStop("challenge", [], retryAfterMs);
   if (
     /\b(?:401|403)\b|unauthori[sz]ed|forbidden|denied|blocked|access restricted|authentication required/i.test(
       normalized,
     )
   )
-    return new MatrixStop("access-denied");
+    return new MatrixStop("access-denied", [], retryAfterMs);
+  if (/rate\s*limit|throttl|retry\s*after|too many requests|\b429\b/i.test(normalized))
+    return new MatrixStop("rate-limited", [], retryAfterMs);
   if (/timed?\s*out|\b(?:408|504)\b/i.test(normalized)) return new MatrixStop("timeout");
   if (/\b503\b|service unavailable/i.test(normalized)) return new MatrixStop("service-error");
   const lines = text
@@ -125,7 +135,19 @@ export function matrixDiagnostic(text: string): MatrixStop | undefined {
 }
 
 export function matrixEnvelopeDiagnostic(value: unknown) {
+  const meta = z
+    .object({
+      retryAfterMs: z.number().int().nonnegative().optional(),
+      retryAfter: z.union([z.string(), z.number()]).optional(),
+    })
+    .safeParse(value).data;
   const notes = diagnostics.safeParse(value).data?.notes;
+  if (meta?.retryAfterMs !== undefined || meta?.retryAfter !== undefined)
+    return matrixDiagnostic(
+      (notes ?? []).join("\n") +
+        "\nRetry-After: " +
+        (meta.retryAfterMs !== undefined ? Math.ceil(meta.retryAfterMs / 1000) : meta.retryAfter),
+    );
   return notes && matrixDiagnostic(notes.join("\n"));
 }
 

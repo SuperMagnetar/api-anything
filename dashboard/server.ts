@@ -11,7 +11,7 @@ import {
   watchWorkload,
 } from "../src/flights/index.js";
 import { simulate } from "./demo.js";
-import { dateSchema, day, duration, watchIdSchema } from "./model.js";
+import { airportSchema, dateSchema, day, duration, watchIdSchema } from "./model.js";
 import type { DashboardState } from "./state.js";
 
 const staticFiles = new Map([
@@ -109,6 +109,10 @@ export function dashboardServer(state: DashboardState, calendarProvider?: Calend
           response.end(readFileSync(new URL(`./public/${path}`, import.meta.url)));
           return;
         }
+        if (url.pathname === "/api/matrix-alerts") {
+          json(response, state.summaries());
+          return;
+        }
         if (url.pathname === "/api/state") {
           const watch = watchIdSchema.optional().parse(url.searchParams.get("watch") ?? undefined);
           const from = dateSchema.optional().parse(url.searchParams.get("from") ?? undefined);
@@ -116,7 +120,12 @@ export function dashboardServer(state: DashboardState, calendarProvider?: Calend
           const returnDate = url.searchParams.get("return");
           const selected =
             departureDate || returnDate ? selectionSchema.parse({ departureDate, returnDate }) : undefined;
-          const snapshot = state.snapshot(watch, from, selected);
+          const snapshot = state.snapshot(
+            watch,
+            from,
+            selected,
+            airportSchema.optional().parse(url.searchParams.get("origin") ?? undefined),
+          );
           if (native && snapshot.watch && snapshot.workload)
             snapshot.workload = watchWorkload(snapshot.watch, snapshot.today, manualProvider?.maxWindowDays);
           json(response, {
